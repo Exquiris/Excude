@@ -79,6 +79,16 @@
           <label for="feedback">Rework instructions</label>
           <textarea id="feedback" rows="3" maxlength="4000" placeholder="Describe what needs fixing before the next attempt."></textarea>
         </section>
+        <section id="decision-panel" hidden>
+          <h3>Human decision required</h3>
+          <p>Read the latest result and implementation brief. Record the specific choices or requested changes before continuing.</p>
+          <form id="decision-form">
+            <label for="decision-input">Your decision</label>
+            <textarea id="decision-input" rows="5" maxlength="4000" required placeholder="Specify what you approve and any constraints or changes."></textarea>
+            <p class="board-help">This queues the task to continue with your decision. Dispatch may start it immediately if enabled. Integration still requires review.</p>
+            <button type="submit" class="primary">Record decision and queue</button>
+          </form>
+        </section>
         <p id="integration-progress" role="status" hidden></p>
         <div id="review-actions" class="review-actions" aria-label="Task review actions" hidden></div>
       </article>
@@ -123,6 +133,12 @@
         <p id="workflow-reason" class="workflow-reason" hidden></p>
         <div id="workflow-stages" class="workflow-stages" aria-live="polite"></div>
         <p class="board-help workflow-note">Stages reflect recorded events. Older attempts may have incomplete history. Individual subagents are shown only when the factory records them as stages.</p>
+      </section>
+      <section class="panel workflow-panel">
+        <div class="section-header"><div><h2>Live activity</h2><p id="workflow-activity-caption">Recent recorded activity, refreshed automatically.</p></div>
+          <label class="workflow-scope">Show <select id="workflow-activity-scope"><option value="selected">Selected task</option><option value="all">All tasks</option></select></label>
+        </div>
+        <div id="workflow-activity" class="workflow-activity" tabindex="0" aria-label="Recent workflow activity"></div>
       </section>
     </section>
   </main>

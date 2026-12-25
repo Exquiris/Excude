@@ -104,6 +104,8 @@ Select a task to read its message board and post a note, decision or answer. Suc
 
 Messages are stored per task in SQLite. Each new Codex stage receives up to 12 recent messages within a 12,000-character context budget. Messages posted during a running turn reach the next stage or retry. The board does not interrupt turns or initiate retries automatically. Agent handoffs are summaries from the stage output, and may be truncated to 4,000 characters. Avoid posting credentials or sensitive data.
 
+When a task is blocked for a human decision, use **Provide decision** in the inspector. Record the specific choice or requested changes and queue continuation. Excude passes the decision to subsequent stages. Queuing may start work immediately when dispatch is enabled. This action does not merge the task or approve its eventual implementation.
+
 ## Lessons
 
 Open **Lessons** beside **New task** to search findings, inspect their evidence, edit them, or retire them. Each entry records the expected and actual outcomes, the suspected or confirmed cause, and advice for next time. Operators can add lessons and record helpful or unhelpful feedback.
@@ -117,6 +119,8 @@ Feedback records an operator judgment. Usage alone does not establish that a les
 Open **Workflow** in the header to see task dependencies and status. Select a task to inspect recorded research, brief, builder, host checks and review stages. The attempt selector separates rework runs, and **Open inspector** returns to the task controls and documents.
 
 The graph updates with the dashboard. Running indicators respect reduced-motion preferences. Stage history is available for runs recorded after this feature was installed, with older host gate events shown when available. The view displays factory stages and does not infer individual Codex subagents from tool calls.
+
+The live activity feed shows recent events for the selected task or all tasks. Command and tool starts appear when Codex reports them, and command details can be expanded. The feed updates automatically and does not stream private reasoning or command output.
 
 ## Approval and integration (live)
 

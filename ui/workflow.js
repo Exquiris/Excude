@@ -4,6 +4,7 @@
   const svgNS = "http://www.w3.org/2000/svg";
   let open = false, selectedTask = null, snapshot = null, graphKey = "", stageKey = "";
   let events = [], requested = 0, lastFetch = 0, lastTaskState = "", chosenRound = "latest";
+  let activityEvents = [], activityKey = "", activityScope = "selected";
   let observer;
   const element = (tag, className, text) => {
     const el = document.createElement(tag);
@@ -78,6 +79,7 @@
         button.setAttribute("aria-pressed", String(task.id === selectedTask));
         button.append(element("span", "workflow-node-meta", `#${task.id} · ${task.role}`),
           element("strong", "", task.title), element("span", "workflow-state", state));
+        if (state === "running") button.append(element("span", "workflow-node-activity"));
         if (state === "waiting") {
           const missing = task.dependencies.filter(id => !snapshot.tasks.some(t => t.id === id && t.status === "completed"));
           button.append(element("span", "workflow-node-meta", "Waiting on "+missing.map(id => "#"+id).join(", ")));
@@ -90,6 +92,14 @@
     if (!snapshot.tasks.length) graph.append(element("p", "", "No tasks yet."));
     if (focused) graph.querySelector(`[data-task="${focused}"]`)?.focus({preventScroll:true});
     drawEdges();
+  }
+  function updateNodeActivity() {
+    for (const label of byId("workflow-graph").querySelectorAll(".workflow-node-activity")) {
+      const id = Number(label.closest("[data-task]").dataset.task);
+      const event = snapshot.events.find(e => e.task_id === id && usefulActivity(e));
+      const text = event ? String(event.message) : "Waiting for a recorded event";
+      label.textContent = text.length > 90 ? text.slice(0, 90)+"…" : text;
+    }
   }
   function rounds() {
     const groups = [];
@@ -159,6 +169,51 @@
       target.append(card);
     }
   }
+  function usefulActivity(event) {
+    return event.task_id != null && event.message &&
+      !/^(Completed turn usage:|Completed reasoning$|Completed tool call \(name unavailable\))/.test(event.message);
+  }
+  function renderActivity() {
+    if (!open || !snapshot) return;
+    const target = byId("workflow-activity");
+    const source = activityScope === "all" ? snapshot.events : activityEvents;
+    const items = (source || []).filter(usefulActivity).slice(0, 50);
+    const running = snapshot.tasks.filter(t => t.status === "running").length;
+    byId("workflow-activity-caption").textContent =
+      `${running} running · ${activityScope === "all" ? "All tasks" : "Selected task"} · Updates automatically`;
+    const key = JSON.stringify([activityScope, selectedTask, items.map(e=>e.id)]);
+    if (key === activityKey) return;
+    activityKey = key;
+    const expanded = new Set([...target.querySelectorAll("details[open]")].map(el=>el.dataset.event));
+    const scroll = target.scrollTop, height = target.scrollHeight;
+    target.replaceChildren();
+    if (!items.length) target.append(element("p", "workflow-empty", "No activity recorded yet."));
+    for (const event of items) {
+      const row = element("article", "workflow-activity-row");
+      const meta = element("div", "workflow-activity-meta");
+      const time = element("time", "", new Date(event.created_at).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+      time.dateTime = event.created_at; meta.append(time);
+      if (activityScope === "all") {
+        const task = element("button", "secondary small", "Task #"+event.task_id);
+        task.onclick = () => { activityScope = "selected"; byId("workflow-activity-scope").value = "selected"; selectTask(event.task_id); };
+        meta.append(task);
+      }
+      row.append(meta);
+      const message = String(event.message);
+      const body = element("div", "workflow-activity-message", message.length > 220 ? message.slice(0, 220)+"…" : message);
+      row.append(body);
+      if (event.detail || message.length > 220) {
+        const detail = element("details", "workflow-activity-detail"); detail.dataset.event = String(event.id);
+        detail.open = expanded.has(String(event.id));
+        detail.append(element("summary", "", event.detail ? "Command details" : "Full message"));
+        if (message.length > 220) detail.append(element("pre", "", message));
+        if (event.detail) detail.append(element("pre", "", event.detail));
+        row.append(detail);
+      }
+      target.append(row);
+    }
+    if (scroll > 0) target.scrollTop = scroll + Math.max(0, target.scrollHeight-height);
+  }
   async function loadEvents(force = false) {
     if (!open || selectedTask === null) return;
     const task = snapshot.tasks.find(t => t.id === selectedTask);
@@ -168,16 +223,18 @@
     lastFetch = Date.now(); lastTaskState = state;
     const token = ++requested, id = selectedTask;
     try {
-      const result = await api("/api/tasks/"+id+"/workflow");
+      const [result, activity] = await Promise.all([
+        api("/api/tasks/"+id+"/workflow"), api("/api/tasks/"+id+"/events")
+      ]);
       if (!open || token !== requested || id !== selectedTask) return;
-      events = result; renderStages();
+      events = result; activityEvents = activity; renderStages(); renderActivity();
     } catch (error) {
       if (open && token === requested) byId("workflow-stages").textContent = "Could not load workflow: "+error.message;
     }
   }
   function selectTask(id) {
-    selectedTask = id; chosenRound = "latest"; events = []; stageKey = ""; requested++;
-    renderGraph(); renderStages(); void loadEvents(true);
+    selectedTask = id; chosenRound = "latest"; events = []; activityEvents = []; stageKey = ""; requested++;
+    renderGraph(); updateNodeActivity(); renderStages(); renderActivity(); void loadEvents(true);
   }
   function render(data) {
     snapshot = data;
@@ -187,7 +244,7 @@
       const task = data.tasks.find(t => t.status === "running") || data.tasks.find(t => t.status === "blocked") || data.tasks[0];
       if (task) selectTask(task.id);
     }
-    renderGraph(); renderStages(); void loadEvents();
+    renderGraph(); updateNodeActivity(); renderStages(); renderActivity(); void loadEvents();
   }
   function toggle(show) {
     open = show;
@@ -203,6 +260,7 @@
   byId("open-workflow").onclick = () => toggle(!open);
   byId("back-dashboard").onclick = () => toggle(false);
   byId("workflow-round").onchange = e => { chosenRound = e.target.value; renderStages(); };
+  byId("workflow-activity-scope").onchange = e => { activityScope = e.target.value; renderActivity(); if (activityScope === "selected") void loadEvents(true); };
   byId("workflow-inspect").onclick = () => {
     if (selectedTask === null) return;
     selected = selectedTask; globalLog = false; toggle(false);

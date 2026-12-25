@@ -5,6 +5,9 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- Human-decision blockers now offer a decision form that records the operator's choice and queues continuation.
+- Live Workflow activity feed with selected-task and all-task views, command details and recent activity on running nodes.
+- Codex command and tool start events where the provider reports them.
 - Live Workflow view with task dependencies, recorded agent stages, host checks and separate attempts.
 - Workflow stage events and a task workflow endpoint for live inspection.
 - Workflow task selection opens the inspector, with waiting and blocking reasons and reduced-motion support.
@@ -20,6 +23,7 @@ Notable changes to Excude are recorded here.
 - Worker handoffs and planner questions in task threads, with recent messages included in subsequent Codex stages.
 
 ### Changed
+- Human-decision blockers require a recorded decision before rework can be queued. Subsequent planning receives that decision.
 - Added spacing and bounded scrolling to dashboard panels, sortable task queues, and compact expandable activity and message views.
 - Browser smoke gates can run on the host for gameplay and QA tasks, with results supplied to independent review.
 - Activity details redact sensitive command arguments while exposing available command context.

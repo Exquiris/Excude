@@ -6,6 +6,28 @@ const { JSDOM } = require("jsdom");
 const ui = path.join(__dirname, "..");
 const read = name => fs.readFileSync(path.join(ui, name), "utf8");
 
+test("human decision blockers offer a decision form and queue continuation", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  await tick();
+  run('mock.tasks[0].status="blocked";mock.tasks[0].summary="Implementation brief needs a human decision. NEEDS_HUMAN";data=structuredClone(mock);selected=1;render()');
+  assert.equal(window.document.querySelector("#decision-panel").hidden,false);
+  assert.equal(window.document.querySelector('[data-action="retry"]'),null);
+  window.document.querySelector("#task-details [data-action=decision]").click();
+  assert.equal(window.document.activeElement.id,"decision-input");
+  window.document.querySelector("#decision-input").value="Approve the proposed versioning policy.";
+  window.document.querySelector("#decision-form").dispatchEvent(new window.Event("submit",{bubbles:true,cancelable:true}));
+  await tick();
+  assert.equal(run('mock.tasks[0].status'),"queued");
+  assert.equal(run('mock.messages.at(-1).kind'),"decision");
+  assert.equal(window.document.querySelector("#decision-panel").hidden,true);
+  dom.window.close();
+});
+
 test("workflow shows dependencies, recorded stages and opens the inspector", async () => {
   const dom = new JSDOM(read("index.html"), { url:"http://localhost/?preview", runScripts:"outside-only" });
   const {window} = dom;
@@ -26,6 +48,16 @@ test("workflow shows dependencies, recorded stages and opens the inspector", asy
   await tick();
   assert.match(window.document.querySelector("#workflow-stages").textContent, /Builder/);
   assert.match(window.document.querySelector("#workflow-stages .state-running").textContent, /running/);
+  run('event(4,"Command cargo test started")');
+  window.document.querySelector('[data-task="1"]').click();
+  window.document.querySelector('[data-task="4"]').click();
+  await tick();
+  assert.match(window.document.querySelector("#workflow-activity").textContent, /Command cargo test started/);
+  const scope=window.document.querySelector("#workflow-activity-scope");
+  scope.value="all";scope.dispatchEvent(new window.Event("change"));
+  assert.ok(window.document.querySelector("#workflow-activity button"));
+  scope.value="selected";scope.dispatchEvent(new window.Event("change"));
+  await tick();
   run('event(4,"Workflow stage builder completed");event(4,"Workflow attempt 2 started");event(4,"Workflow stage reviewer started")');
   window.document.querySelector('[data-task="1"]').click();
   window.document.querySelector('[data-task="4"]').click();

@@ -337,18 +337,26 @@ async fn prepare_brief(
     if task.attempts > 0 {
         if let Ok(Some((research, brief))) = artifacts::previous_brief(state, task.id) {
             if brief.trim_start().starts_with("NEEDS_HUMAN") {
-                return Err(Outcome::Blocked(format!(
-                    "Implementation brief needs a human decision.\n{brief}"
-                )));
-            }
-            if artifacts::write(dir, "research.md", &research).is_err()
+                if !task
+                    .summary
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("Human decision recorded.")
+                {
+                    return Err(Outcome::Blocked(format!(
+                        "Implementation brief needs a human decision.\n{brief}"
+                    )));
+                }
+                // Rebuild the brief with the recorded decision in the message board.
+            } else if artifacts::write(dir, "research.md", &research).is_err()
                 || artifacts::write(dir, "brief.md", &brief).is_err()
             {
                 return Err(Outcome::Blocked(
                     "Could not save reused preparation documents.".into(),
                 ));
+            } else {
+                return Ok(brief);
             }
-            return Ok(brief);
         }
     }
     let _ = db.event(
@@ -377,7 +385,7 @@ async fn prepare_brief(
     }
     let _ = db.event(Some(task.id), "Preparing implementation brief");
     let brief_prompt = format!(
-        "Prepare an implementation brief for task #{}: {}.\nObjective: {}\nAcceptance: {}\nRepository research follows.\n{}\nReturn concise Markdown instructions for a coding worker. Preserve the original scope and decisions. Include investigation, focused implementation, meaningful verification, and material uncertainties. Do not edit files or invent acceptance criteria. If a material product, architecture, security, or compatibility decision remains unresolved, start the first line with NEEDS_HUMAN and explain the decision. Otherwise start with a Markdown heading.",
+        "Prepare an implementation brief for task #{}: {}.\nObjective: {}\nAcceptance: {}\nRepository research follows.\n{}\nReturn concise Markdown instructions for a coding worker. Preserve the original scope and decisions. Include investigation, focused implementation, meaningful verification, and material uncertainties. Respect explicit human decisions in the task message board. Ask again only for material decisions that remain unresolved. Do not edit files or invent acceptance criteria. If a material product, architecture, security, or compatibility decision remains unresolved, start the first line with NEEDS_HUMAN and explain the decision. Otherwise start with a Markdown heading.",
         task.id, task.title, task.objective, task.acceptance, research
     );
     let brief = preparation_step(cfg, db, task, model, worktree, &brief_prompt, "planner").await?;
@@ -606,6 +614,19 @@ async fn run_codex(
                                 "thread.started"=>{if stage == "builder" { if let Some(thread)=v.get("thread_id").and_then(Value::as_str){db.thread(task.id,thread)?;} }},
                                 "turn.completed"=>{completed=true;db.event(Some(task.id),&format!("Completed turn usage: {}",v.get("usage").unwrap_or(&Value::Null)))?;},
                                 "turn.failed"|"error"=>{failed=true;limited|=quota_error(&line);tail=line.chars().take(2000).collect();db.event(Some(task.id),&tail)?;},
+                                "item.started"=>{
+                                    if let Some(item)=v.get("item") {
+                                        if item.get("type").and_then(Value::as_str)==Some("command_execution") {
+                                            let command=item.get("command").and_then(Value::as_str).and_then(command_summary);
+                                            let message=command.map(|c|format!("Command {c} started")).unwrap_or_else(||"Command started".into());
+                                            if let Some(command)=item.get("command").and_then(Value::as_str) {
+                                                db.event_with_detail(task.id,&message,&display_command(command))?;
+                                            } else { db.event(Some(task.id),&message)?; }
+                                        } else if let Some(label)=tool_event_label(item) {
+                                            db.event(Some(task.id),&label.replacen("Completed tool call","Started tool call",1))?;
+                                        }
+                                    }
+                                }
                                 "item.completed"=>{
                                     if let Some(item)=v.get("item") {
                                         let typ=item.get("type").and_then(Value::as_str).unwrap_or("item");
@@ -892,6 +913,8 @@ mode = sys.argv[sys.argv.index("-s") + 1]
 if stage != "review":
     with pathlib.Path("trace").open("a") as f:
         f.write(stage + ":" + mode + "\n")
+print(json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "cargo test --token=secret"}}))
+print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "cargo test --token=secret", "exit_code": 0}}))
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": message}}))
 print(json.dumps({"type": "turn.completed"}))
 "####,
@@ -959,6 +982,15 @@ print(json.dumps({"type": "turn.completed"}))
         })
         .await;
         assert!(matches!(result, Outcome::Review(_)));
+        let activity = db.events(Some(id)).unwrap();
+        let started = activity
+            .iter()
+            .find(|e| e.message == "Command cargo test started")
+            .unwrap();
+        assert_eq!(started.detail.as_deref(), Some("cargo test [redacted]"));
+        assert!(activity
+            .iter()
+            .any(|e| e.message.starts_with("Command cargo test ended")));
         assert_eq!(
             std::fs::read_to_string(root.join("trace")).unwrap(),
             "research:read-only\nbrief:read-only\nbuild:workspace-write\n"

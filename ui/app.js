@@ -69,7 +69,7 @@ async function api(path,body,method){
     if(workflow)return structuredClone(mock.events.filter(e=>e.task_id===Number(workflow[1])&&e.message.startsWith("Workflow ")));
     const match=path.match(/^\/api\/tasks\/(\d+)\/(action|events)$/);
     if(match){const id=Number(match[1]),t=mock.tasks.find(t=>t.id===id);if(match[2]==="events")return mock.events.filter(e=>e.task_id===id);
-      if(!t)throw Error("Task not found");t.status=({approve:"completed",retry:"queued",cancel:"cancelled",dispatch:"running"})[body.action];if(body.action==="retry")t.attempts=0;if(body.action==="dispatch"){t.status="running";t.started=Date.now();t.attempts++;}event(id,"Operator changed state to "+t.status);return {ok:true};}
+      if(!t)throw Error("Task not found");t.status=({approve:"completed",retry:"queued",resolve_decision:"queued",cancel:"cancelled",dispatch:"running"})[body.action];if(["retry","resolve_decision"].includes(body.action))t.attempts=0;if(body.action==="resolve_decision"){t.summary="Human decision recorded. "+body.feedback;mock.messages.push({id:mock.messages.length+1,task_id:id,created_at:new Date().toISOString(),author:"human",kind:"decision",body:body.feedback});}if(body.action==="dispatch"){t.status="running";t.started=Date.now();t.attempts++;}event(id,"Operator changed state to "+t.status);return {ok:true};}
   }
   const res=await fetch(path,{method:method||(body===undefined?"GET":"POST"),headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await res.json();if(!res.ok)throw Error(data.error||"Request failed");return data;
@@ -115,12 +115,18 @@ function dispatchReason(task){
   if(data.dispatch.priority_only&&task.priority<2)return "Quota policy permits high-priority tasks only";
   return "";
 }
+let decisionTask=null;
 function renderDetail(){
   const t=data.tasks.find(x=>x.id===selected);
-  if(!t){$("task-details").innerHTML='<div class="empty">Select a task in the queue.</div>';$("detail-caption").textContent="Select a task to inspect.";return;}
+  if(!t){$("decision-panel").hidden=true;decisionTask=null;$("task-details").innerHTML='<div class="empty">Select a task in the queue.</div>';$("detail-caption").textContent="Select a task to inspect.";return;}
+  const needsDecision=t.status==="blocked"&&(/NEEDS_HUMAN|needs a human decision/.test(t.summary||""));
+  $("decision-panel").hidden=!needsDecision;
+  if(decisionTask!==(needsDecision?t.id:null)){
+    decisionTask=needsDecision?t.id:null;$("decision-input").value="";
+  }
   $("review-evidence").hidden=!t.worktree;
   $("verification-panel").hidden=!t.worktree||!["blocked","review","failed","interrupted"].includes(t.status);
-  $("rework-feedback").hidden=!["review","blocked","failed","interrupted"].includes(t.status);
+  $("rework-feedback").hidden=needsDecision||!["review","blocked","failed","interrupted"].includes(t.status);
   const stateKey=t.id+":"+t.status+":"+t.attempts+":"+(t.worktree||"");
   if(evidenceId!==t.id){
     evidenceId=t.id;$("feedback").value="";$("diff-status").textContent="";$("diff-patch").replaceChildren();
@@ -135,7 +141,7 @@ function renderDetail(){
     if(t.worktree){void loadDiff(t.id);void loadVerifications(t.id);}
   }
   $("detail-caption").textContent="Task #"+t.id+" · "+t.role;
-  const buttons=t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
+  const buttons=needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
   $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(t.status)+'</div><div class="detail-grid">'+
     [["Role",t.role],["Model",t.model||"Not assigned"],["Attempts",t.attempts],["Dependencies",t.dependencies.join(", ")||"None"],["Branch",t.branch||"—"],["Thread",t.thread_id||"—"],["Worktree",t.worktree||"—"]].map(([k,v])=>'<div><div class="dt">'+esc(k)+'</div><div class="dd">'+esc(v)+'</div></div>').join("")+
     '</div><div class="dt">Objective</div><p class="detail-text">'+esc(t.objective)+'</p><div class="dt">Acceptance criteria</div><p class="detail-text">'+esc(t.acceptance)+'</p>'+(t.summary?'<div class="dt">Latest result</div><div id="worker-summary" class="markdown-body"></div>':"")+
@@ -170,7 +176,7 @@ $("review-actions").onclick=e=>{
   const button=e.target.closest("[data-action]");
   if(!button)return;
   const action=button.dataset.action;
-  if(!["approve","retry","cancel","dispatch"].includes(action))return;
+  if(!["approve","retry","cancel","dispatch","decision"].includes(action))return;
   $("task-details").querySelector('[data-action="'+action+'"]')?.click();
 };
 // Local Markdown links stay inside the task worktree and open in the viewer.
@@ -423,12 +429,20 @@ function selectRow(row){if(!row)return;selected=Number(row.dataset.id);globalLog
 $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));
 $("task-list").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();selectRow(e.target.closest("tr[data-id]"));}};
 $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if(!b||selected===null)return;const action=b.dataset.action;
+  if(action==="decision"){$("decision-input").focus();return;}
   if(data.mode==="codex"&&action==="dispatch"&&!confirm("Dispatch only this task now? It will use Codex allowance. The queue's pause setting stays unchanged."))return;
   if(data.mode==="codex"&&action==="retry"&&!confirm("Confirm no old worker is still running and inspect the existing worktree before retrying."))return;
   if(data.mode==="codex"&&action==="approve"&&!confirm("Approve this task? Excude will commit its changes, merge into main, run integration checks and remove the task worktree after verification. The branch will be kept."))return;
   const id=selected;
   if(data.mode==="codex"&&action==="approve"){integratingTask=id;renderDetail();}
   b.disabled=true;try{await mutate("/api/tasks/"+id+"/action",{action,feedback:action==="retry"?$("feedback").value:undefined});notice(action==="dispatch"?"Task dispatched":"Task updated");}catch{}finally{integratingTask=null;b.disabled=false;if(data)renderDetail();}
+};
+$("decision-form").onsubmit=async e=>{
+  e.preventDefault();const id=decisionTask,feedback=$("decision-input").value.trim();
+  if(id===null||!feedback)return;
+  const button=e.target.querySelector("button");button.disabled=true;
+  try{await mutate("/api/tasks/"+id+"/action",{action:"resolve_decision",feedback});notice("Decision recorded and task queued");}
+  catch{}finally{button.disabled=false;}
 };
 $("show-global").onclick=()=>{globalLog=true;if(data)renderEvents().catch(e=>notice(e.message,true));};
 $("mock-range").oninput=()=>{$("mock-value").textContent=$("mock-range").value+"%";};

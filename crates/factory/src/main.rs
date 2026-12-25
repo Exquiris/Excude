@@ -611,6 +611,13 @@ async fn task_action(
             app.db.action(id, &["review"], "completed")?;
         }
         "dispatch" => dispatch_manual(&app, id)?,
+        "resolve_decision" => {
+            let decision = action
+                .feedback
+                .as_deref()
+                .context("a human decision is required")?;
+            app.db.resolve_decision(id, decision)?;
+        }
         "retry" => {
             if let Some(feedback) = action.feedback.as_deref() {
                 if feedback.len() > 4000 {

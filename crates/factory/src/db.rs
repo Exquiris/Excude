@@ -305,6 +305,11 @@ impl Db {
         if !["blocked", "interrupted", "review", "failed"].contains(&previous.status.as_str()) {
             bail!("task cannot be reworked from {}", previous.status);
         }
+        if previous.status == "blocked"
+            && Self::needs_decision(previous.summary.as_deref().unwrap_or(""))
+        {
+            bail!("record a human decision before continuing this task");
+        }
         let summary = format!(
             "Rework requested.\nOperator feedback: {}\nPrevious result: {}",
             feedback
@@ -317,6 +322,39 @@ impl Db {
             params![id, summary, previous.status],
         )?;
         self.event(Some(id), &summary)
+    }
+    pub fn resolve_decision(&self, id: i64, decision: &str) -> Result<()> {
+        let decision = decision.trim();
+        if decision.is_empty() || decision.chars().count() > 4000 {
+            bail!("decision must contain 1 to 4000 characters");
+        }
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (status, summary): (String, Option<String>) =
+            tx.query_row("SELECT status,summary FROM tasks WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        if status != "blocked" || !Self::needs_decision(summary.as_deref().unwrap_or("")) {
+            bail!("task is not waiting for a human decision");
+        }
+        let result = format!(
+            "Human decision recorded.\nDecision: {decision}\nPrevious result: {}",
+            summary.unwrap_or_default()
+        );
+        tx.execute(
+            "INSERT INTO messages(task_id,author,kind,body) VALUES (?1,'human','decision',?2)",
+            params![id, decision],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='queued', attempts=0, summary=?2 WHERE id=?1",
+            params![id, result],
+        )?;
+        tx.execute("INSERT INTO events(task_id,message) VALUES (?1,'Human decision recorded; task queued')", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn needs_decision(summary: &str) -> bool {
+        summary.contains("NEEDS_HUMAN") || summary.contains("needs a human decision")
     }
     pub fn paused(&self) -> Result<bool> {
         Ok(self.0.lock().unwrap().query_row(
@@ -402,6 +440,42 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn human_decision_is_required_and_queues_without_approving() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = db
+            .add(NewTask {
+                title: "Architecture".into(),
+                role: "architect".into(),
+                objective: "Choose".into(),
+                acceptance: "Review".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        assert!(db.claim_manual(id, "test").unwrap());
+        db.finish(
+            id,
+            "blocked",
+            "Implementation brief needs a human decision. NEEDS_HUMAN",
+            false,
+        )
+        .unwrap();
+        assert!(db.request_rework(id, None).is_err());
+        assert!(db.resolve_decision(id, "  ").is_err());
+        db.resolve_decision(id, "Use the proposed versioning policy.")
+            .unwrap();
+        let task = db.get(id).unwrap();
+        assert_eq!(task.status, "queued");
+        assert_eq!(task.attempts, 0);
+        assert!(task
+            .summary
+            .unwrap()
+            .starts_with("Human decision recorded."));
+        let messages = db.messages(id).unwrap();
+        assert_eq!(messages.last().unwrap().kind, "decision");
+        assert!(db.resolve_decision(id, "Duplicate").is_err());
+    }
     #[test]
     fn workflow_events_exclude_unrelated_activity() {
         let db = Db::open(Path::new(":memory:")).unwrap();
