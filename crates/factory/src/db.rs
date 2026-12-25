@@ -377,11 +377,53 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(entries)
     }
+
+    pub fn workflow_events(&self, task: i64) -> Result<Vec<Event>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,task_id,created_at,message FROM events
+            WHERE task_id=?1 AND (message LIKE 'Workflow %' OR message LIKE 'Running gate %'
+            OR message LIKE 'Passed gate %' OR message LIKE 'Gate % failed%')
+            ORDER BY id DESC LIMIT 300",
+        )?;
+        let rows = stmt.query_map([task], |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                created_at: r.get(2)?,
+                message: r.get(3)?,
+                detail: None,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workflow_events_exclude_unrelated_activity() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = db
+            .add(NewTask {
+                title: "Workflow".into(),
+                role: "qa".into(),
+                objective: "Check".into(),
+                acceptance: "Pass".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        db.event(Some(id), "Workflow attempt 1 started").unwrap();
+        db.event(Some(id), "Command ended").unwrap();
+        db.event(Some(id), "Running gate Browser smoke").unwrap();
+        db.event(Some(id), "Passed gate Browser smoke").unwrap();
+        let events = db.workflow_events(id).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].message, "Passed gate Browser smoke");
+        assert_eq!(events[2].message, "Workflow attempt 1 started");
+    }
     #[test]
     fn event_details_are_returned_with_their_event() {
         let db = Db::open(Path::new(":memory:")).unwrap();

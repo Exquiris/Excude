@@ -161,3 +161,56 @@
 #lesson-form:not([hidden]) { display: grid; gap: 10px; border-top: 1px solid var(--line); margin-top: 18px; padding-top: 16px; }
 #lesson-form label { display: grid; gap: 5px; }
 #lesson-form textarea { min-height: 65px; resize: vertical; }
+
+#workflow-view .heading { align-items: center; }
+.workflow-panel { margin-bottom: 18px; }
+.workflow-scroll { overflow: auto; border-top: 1px solid var(--line); background: var(--panel-2); }
+#workflow-canvas {
+  position: relative; min-width: 100%; width: max-content; min-height: 150px;
+  background-image: radial-gradient(var(--line) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+#workflow-graph { position: relative; display: flex; align-items: center; gap: 76px; padding: 32px; }
+.workflow-column { display: grid; gap: 18px; width: 218px; }
+#workflow-edges { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; color: #536879; }
+.workflow-edge { fill: none; stroke: #536879; stroke-width: 1.6; }
+.workflow-edge.ready { stroke: #6ca78e; }
+.workflow-node, .workflow-step {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  border: 1px solid var(--line); border-left: 3px solid #536879; border-radius: 9px;
+  background: var(--panel); color: var(--text); padding: 13px 15px; text-align: left;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.workflow-node { width: 100%; font-weight: 400; box-shadow: 0 3px 10px #0002; }
+.workflow-node:hover, .workflow-node[aria-pressed="true"] { border-color: var(--green); background: #1b2b35; }
+.workflow-node-meta { color: var(--sub); font-size: 11px; font-weight: 400; }
+.workflow-state { font-size: 11px; font-weight: 650; text-transform: capitalize; color: var(--sub); }
+.state-running { border-left-color: #72b9ff; }
+.state-running .workflow-state { color: #8ec7ff; }
+.state-completed, .state-review { border-left-color: var(--green); }
+.state-completed .workflow-state, .state-review .workflow-state { color: var(--green); }
+.state-blocked, .state-waiting, .state-interrupted { border-left-color: var(--amber); }
+.state-blocked .workflow-state, .state-waiting .workflow-state, .state-interrupted .workflow-state { color: var(--amber); }
+.state-failed { border-left-color: #ef8282; }
+.state-running .workflow-state::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px;
+  border-radius: 50%; background: #72b9ff; animation: workflow-pulse 1.7s ease-in-out infinite;
+}
+@keyframes workflow-pulse { 50% { opacity: .4; box-shadow: 0 0 0 5px #72b9ff25; } }
+.workflow-attempt { display: flex; align-items: center; gap: 10px; margin: 0 20px 14px; color: var(--sub); font-size: 12px; }
+.workflow-attempt select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; }
+.workflow-stages { display: flex; gap: 24px; overflow: auto; padding: 6px 20px 20px; }
+.workflow-step { flex: 0 0 160px; position: relative; }
+.workflow-step + .workflow-step::before { content: "→"; position: absolute; left: -20px; top: 35%; color: var(--muted); }
+.workflow-note { margin: 0 20px 18px; }
+.workflow-empty { font-size: 13px; }
+@media (prefers-reduced-motion: reduce) {
+  .state-running .workflow-state::before { animation: none; }
+}
+@media (max-width: 760px) {
+  .topbar { height: auto; min-height: 70px; padding-top: 10px; padding-bottom: 10px; flex-wrap: wrap; }
+  .header-status { flex-wrap: wrap; }
+  .workflow-panel .section-header { flex-wrap: wrap; }
+  #workflow-graph { padding: 20px; gap: 48px; }
+}
+.workflow-reason { margin: 0 20px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; font-size: 12px; overflow-wrap: anywhere; }

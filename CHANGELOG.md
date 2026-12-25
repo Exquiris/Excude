@@ -5,6 +5,9 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- Live Workflow view with task dependencies, recorded agent stages, host checks and separate attempts.
+- Workflow stage events and a task workflow endpoint for live inspection.
+- Workflow task selection opens the inspector, with waiting and blocking reasons and reduced-motion support.
 - Human-decision handling for research and implementation briefs before building.
 - Task handovers and review documents with numbered runs, a Markdown viewer, linked project documents and structured diff inspection.
 - Rework feedback in the dashboard and task context.

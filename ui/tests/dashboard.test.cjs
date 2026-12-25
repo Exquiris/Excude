@@ -6,6 +6,42 @@ const { JSDOM } = require("jsdom");
 const ui = path.join(__dirname, "..");
 const read = name => fs.readFileSync(path.join(ui, name), "utf8");
 
+test("workflow shows dependencies, recorded stages and opens the inspector", async () => {
+  const dom = new JSDOM(read("index.html"), { url:"http://localhost/?preview", runScripts:"outside-only" });
+  const {window} = dom;
+  window.setInterval = () => 0;
+  window.structuredClone = structuredClone;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const vm = require("node:vm"), context = dom.getInternalVMContext();
+  const run = code => vm.runInContext(code, context);
+  for (const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js","workflow.js"]) run(read(file));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  window.document.querySelector("#open-workflow").click();
+  await tick();
+  assert.equal(window.document.querySelector("#workflow-view").hidden, false);
+  assert.equal(window.document.querySelectorAll(".workflow-node").length, 6);
+  assert.match(window.document.querySelector(".workflow-node.state-waiting").textContent, /Waiting on/);
+  window.document.querySelector('[data-task="4"]').click();
+  await tick();
+  assert.match(window.document.querySelector("#workflow-stages").textContent, /Builder/);
+  assert.match(window.document.querySelector("#workflow-stages .state-running").textContent, /running/);
+  run('event(4,"Workflow stage builder completed");event(4,"Workflow attempt 2 started");event(4,"Workflow stage reviewer started")');
+  window.document.querySelector('[data-task="1"]').click();
+  window.document.querySelector('[data-task="4"]').click();
+  await tick();
+  const round=window.document.querySelector("#workflow-round");
+  assert.equal(round.options.length,2);
+  round.value=round.options[1].value;
+  round.dispatchEvent(new window.Event("change"));
+  assert.match(window.document.querySelector("#workflow-stages").textContent,/Builder/);
+  assert.doesNotMatch(window.document.querySelector("#workflow-stages").textContent,/Independent review/);
+  window.document.querySelector("#workflow-inspect").click();
+  assert.equal(window.document.querySelector("#dashboard-view").hidden, false);
+  assert.match(window.document.querySelector("#detail-caption").textContent, /#4/);
+  dom.window.close();
+});
+
 test("lessons can be added, searched, edited and rated in preview", async () => {
   const dom = new JSDOM(read("index.html"), { url: "http://localhost/?preview", runScripts: "outside-only" });
   const { window } = dom;

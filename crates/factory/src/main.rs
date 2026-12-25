@@ -212,6 +212,18 @@ async fn main() -> Result<()> {
             }),
         )
         .route(
+            "/workflow.js",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    include_str!("../../../ui/workflow.js"),
+                )
+            }),
+        )
+        .route(
             "/vendor/marked.umd.js",
             get(|| async {
                 (
@@ -253,6 +265,7 @@ async fn main() -> Result<()> {
         .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
         .route("/api/lessons/{id}/feedback", post(lesson_feedback))
         .route("/api/tasks/{id}/events", get(task_events))
+        .route("/api/tasks/{id}/workflow", get(task_workflow))
         .route(
             "/api/tasks/{id}/verifications",
             get(task_verifications).post(verify_task),
@@ -478,6 +491,15 @@ async fn task_events(
 ) -> ApiResult<Json<Vec<db::Event>>> {
     local_mutation(&headers, app.cfg.server.port)?;
     Ok(Json(app.db.events(Some(id))?))
+}
+async fn task_workflow(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<db::Event>>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.get(id)?;
+    Ok(Json(app.db.workflow_events(id)?))
 }
 #[derive(Deserialize)]
 struct DocumentQuery {
@@ -761,6 +783,10 @@ fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
 }
 
 async fn run_task(app: App, task: Task, model: String) -> Result<()> {
+    app.db.event(
+        Some(task.id),
+        &format!("Workflow attempt {} started", task.attempts + 1),
+    )?;
     let worktree = if app.cfg.provider.mode == "codex" {
         Some(workspace::prepare(&app.db, &app.state_dir, &app.cfg.project.repo, &task).await?)
     } else {

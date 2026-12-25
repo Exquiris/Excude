@@ -19,12 +19,13 @@ function event(task_id,message){mock.events.unshift({id:mock.events.length+1,tas
 if(preview){
   mock.tasks=sample.map(([title,role,priority,dependencies,status],i)=>({id:i+1,title,role,priority,dependencies,status,objective:"Preview objective: "+title,acceptance:"Demonstrate the workflow; no actual agent execution.",attempts:status==="queued"?0:1,model:status==="queued"?null:role==="architect"?"gpt-6.2-sol":"gpt-6-luna",summary:status==="review"?"Simulated result. Approve to unblock dependent tasks.":null}));
   event(1,"Implementation complete; awaiting review");event(4,"Mock Luna worker started");event(6,"Workspace initialized (mock)");
+  event(4,"Workflow attempt 1 started");event(4,"Workflow stage builder started");
 }
 function demoDecision(){
   const remaining=Math.min(...mock.quota.windows.map(w=>w.remaining));
   return remaining<=5?{limit:0,reason:"Allowance near exhaustion",conservative:true,priority_only:true}:remaining<=10?{limit:0,reason:"Checkpoint/reserve threshold; no new work",conservative:true,priority_only:true}:remaining<=20?{limit:1,reason:"Priority-only mode",priority_only:true,conservative:true}:remaining<=40?{limit:2,reason:"Conservation mode",conservative:true}: {limit:4,reason:"Normal operation",conservative:false};
 }
-function finishMock(t){t.status="review";t.summary="Simulated result only. No Codex request or files changed.";event(t.id,"Mock worker finished; awaiting review");}
+function finishMock(t){t.status="review";t.summary="Simulated result only. No Codex request or files changed.";event(t.id,"Workflow stage builder completed");event(t.id,"Mock worker finished; awaiting review");}
 if(preview)setInterval(()=>{
   mock.tasks.filter(t=>t.status==="running").forEach(t=>{if(!t.started)t.started=Date.now();if(Date.now()-t.started>4200)finishMock(t);});
   if(mock.paused)return;
@@ -34,7 +35,7 @@ if(preview)setInterval(()=>{
     if(t.status!=="queued"||(d.priority_only&&t.priority<2)||!t.dependencies.every(id=>mock.tasks.some(x=>x.id===id&&x.status==="completed")))continue;
     const sol=["architect","planner","performance","integration"].includes(t.role);
     if(d.conservative&&sol)continue;
-    t.status="running";t.started=Date.now();t.attempts++;t.model=sol?"gpt-6.2-sol":"gpt-6-luna";event(t.id,"Mock worker started");slots--;
+    t.status="running";t.started=Date.now();t.attempts++;t.model=sol?"gpt-6.2-sol":"gpt-6-luna";event(t.id,"Workflow attempt "+t.attempts+" started");event(t.id,"Workflow stage builder started");event(t.id,"Mock worker started");slots--;
   }
 },1000);
 async function api(path,body,method){
@@ -64,6 +65,8 @@ async function api(path,body,method){
       mock.messages.push({id:mock.messages.length+1,task_id:id,created_at:new Date().toISOString(),author:"human",kind:body.kind,body:body.body.trim()});
       return {ok:true};
     }
+    const workflow=path.match(/^\/api\/tasks\/(\d+)\/workflow$/);
+    if(workflow)return structuredClone(mock.events.filter(e=>e.task_id===Number(workflow[1])&&e.message.startsWith("Workflow ")));
     const match=path.match(/^\/api\/tasks\/(\d+)\/(action|events)$/);
     if(match){const id=Number(match[1]),t=mock.tasks.find(t=>t.id===id);if(match[2]==="events")return mock.events.filter(e=>e.task_id===id);
       if(!t)throw Error("Task not found");t.status=({approve:"completed",retry:"queued",cancel:"cancelled",dispatch:"running"})[body.action];if(body.action==="retry")t.attempts=0;if(body.action==="dispatch"){t.status="running";t.started=Date.now();t.attempts++;}event(id,"Operator changed state to "+t.status);return {ok:true};}
@@ -102,6 +105,7 @@ function render(){
   $("worker-limit").textContent=data.paused?0:data.dispatch.limit;$("reserve").textContent=data.reserve_percent+"%";$("mock-controls").hidden=data.mode!=="mock";
   if(!$("task-dialog").open)$("role").innerHTML=data.roles.map(r=>'<option>'+esc(r)+'</option>').join("");
   renderDetail();
+  window.ExcudeWorkflow?.render(data);
 }
 function dispatchReason(task){
   const waiting=task.dependencies.filter(id=>!data.tasks.some(t=>t.id===id&&t.status==="completed"));

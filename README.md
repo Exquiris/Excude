@@ -112,6 +112,12 @@ An independent reviewer may propose a structured lesson with its verdict. Propos
 
 Feedback records an operator judgment. Usage alone does not establish that a lesson caused a successful outcome. Reviewers may omit proposals when evidence is insufficient. Lessons do not change code, project guidance, permissions or dispatch settings.
 
+## Live workflow
+
+Open **Workflow** in the header to see task dependencies and status. Select a task to inspect recorded research, brief, builder, host checks and review stages. The attempt selector separates rework runs, and **Open inspector** returns to the task controls and documents.
+
+The graph updates with the dashboard. Running indicators respect reduced-motion preferences. Stage history is available for runs recorded after this feature was installed, with older host gate events shown when available. The view displays factory stages and does not infer individual Codex subagents from tool calls.
+
 ## Approval and integration (live)
 
 Each task has an isolated worktree under `.factory/codex/worktrees/task-ID`, on `factory/task-ID`. Inspect the documents, changed files and patch in the dashboard. **Approve and merge** asks for confirmation, then commits the task changes, merges the branch into the checked-out project `main`, runs the configured gates on that checkout, and removes the task worktree after verification. The branch remains available in Git. Only explicit operator approval triggers this flow.

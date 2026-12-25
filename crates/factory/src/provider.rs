@@ -580,6 +580,7 @@ async fn run_codex(
         .kill_on_drop(true)
         .spawn()
         .context("cannot launch Codex CLI")?;
+    db.event(Some(task.id), &format!("Workflow stage {stage} started"))?;
     let mut input = child.stdin.take().context("missing stdin")?;
     input.write_all(prompt.as_bytes()).await?;
     input.shutdown().await?;
@@ -638,6 +639,17 @@ async fn run_codex(
         }
     }
     let status = child.wait().await?;
+    db.event(
+        Some(task.id),
+        &format!(
+            "Workflow stage {stage} {}",
+            if status.success() && completed && !failed {
+                "completed"
+            } else {
+                "failed"
+            }
+        ),
+    )?;
     if limited {
         return Ok(Outcome::Interrupted("Provider reported a usage/rate limit; pause and refresh quota before retrying. Worktree retained.".into()));
     }

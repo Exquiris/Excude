@@ -9,13 +9,15 @@
   <script src="vendor/purify.min.js" defer></script>
   <script src="render.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="workflow.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="./"><img class="brand-logo" src="../assets/excude-mark.svg" alt=""><span>Excude<span class="brand-sub">Software factory</span></span></a>
-    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-lessons">Lessons</button><button id="new-task" class="primary">+ New task</button></div>
+    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-workflow" aria-pressed="false">Workflow</button><button class="secondary" id="open-lessons">Lessons</button><button id="new-task" class="primary">+ New task</button></div>
   </header>
   <main class="shell">
+    <div id="dashboard-view">
     <section class="heading"><div><div class="eyebrow" id="profile">Factory</div><h1 id="project">Operations</h1><p id="subtitle">Task orchestration and usage monitoring</p></div><span id="dispatch-label" class="status-label"><i></i> Connecting</span></section>
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <section class="overview" aria-label="Factory overview">
@@ -104,6 +106,25 @@
       </article>
     </section>
     <footer><span>Local-first · Human-approved integration</span><span id="footer-mode"></span></footer>
+    </div>
+    <section id="workflow-view" hidden aria-labelledby="workflow-heading">
+      <div class="heading"><div><div class="eyebrow">Live view</div><h1 id="workflow-heading">Workflow</h1><p>Task dependencies and observed worker activity.</p></div>
+        <button id="back-dashboard" class="secondary">Back to dashboard</button></div>
+      <section class="panel workflow-panel">
+        <div class="section-header"><div><h2>Project graph</h2><p>Select a task to inspect its recorded stages.</p></div><span id="workflow-count" class="count"></span></div>
+        <div class="workflow-scroll" tabindex="0" aria-label="Scrollable task dependency graph">
+          <div id="workflow-canvas"><svg id="workflow-edges" aria-hidden="true"></svg><div id="workflow-graph"></div></div>
+        </div>
+      </section>
+      <section class="panel workflow-panel">
+        <div class="section-header"><div><h2 id="workflow-task-title">Task activity</h2><p id="workflow-task-caption">Select a task above.</p></div>
+          <button id="workflow-inspect" class="secondary" disabled>Open inspector</button></div>
+        <div class="workflow-attempt"><label for="workflow-round">Attempt</label><select id="workflow-round"></select></div>
+        <p id="workflow-reason" class="workflow-reason" hidden></p>
+        <div id="workflow-stages" class="workflow-stages" aria-live="polite"></div>
+        <p class="board-help workflow-note">Stages reflect recorded events. Older attempts may have incomplete history. Individual subagents are shown only when the factory records them as stages.</p>
+      </section>
+    </section>
   </main>
 
   <dialog id="command-dialog" aria-labelledby="command-dialog-title">
