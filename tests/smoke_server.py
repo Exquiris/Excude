@@ -33,6 +33,10 @@ with tempfile.TemporaryDirectory() as temp:
         api("/api/control",{"paused":True})
         api("/api/mock/quota",{"remaining":9})
         a=task("Smoke parent",[]);b=task("Smoke child",[a])
+        api(f"/api/tasks/{a}/messages",{"kind":"decision","body":"Keep the public API stable."})
+        messages=api(f"/api/tasks/{a}/messages")
+        assert len(messages)==1 and messages[0]["author"]=="human" and messages[0]["kind"]=="decision"
+        assert api(f"/api/tasks/{b}/messages")==[]
         api("/api/control",{"paused":False})
         time.sleep(1.3);assert state(a)=="queued" and state(b)=="queued"
         api("/api/mock/quota",{"remaining":100})

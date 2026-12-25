@@ -19,6 +19,149 @@ pub enum Outcome {
     Blocked(String),
 }
 
+// Report only allowlisted command names and subcommands, never arguments or output.
+fn command_summary(command: &str) -> Option<String> {
+    let mut words = command.split_whitespace();
+    let executable = words.next()?.rsplit('/').next()?;
+    if !matches!(
+        executable,
+        "git" | "cargo" | "npm" | "python3" | "node" | "rg" | "ls" | "cat" | "sed" | "pwd"
+    ) {
+        return None;
+    }
+    let subcommand = words.next().filter(|word| match executable {
+        "git" => matches!(
+            *word,
+            "status" | "diff" | "show" | "log" | "add" | "commit" | "branch"
+        ),
+        "cargo" => matches!(*word, "check" | "test" | "fmt" | "clippy" | "build" | "run"),
+        "npm" => matches!(*word, "test" | "run" | "install" | "ci"),
+        _ => false,
+    });
+    Some(match subcommand {
+        Some(sub) => format!("{executable} {sub}"),
+        None => executable.to_owned(),
+    })
+}
+
+// Extract command fields only. Never store arbitrary tool code, arguments or output.
+fn tool_command(item: &Value) -> Option<String> {
+    let args = item.get("arguments").or_else(|| item.get("input"))?;
+    let parsed;
+    let args = if let Some(raw) = args.as_str() {
+        parsed =
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| serde_json::json!({"code": raw}));
+        &parsed
+    } else {
+        args
+    };
+    if let Some(command) = args
+        .get("cmd")
+        .or_else(|| args.get("command"))
+        .and_then(Value::as_str)
+    {
+        return Some(command.to_owned());
+    }
+    // Code-mode calls sometimes wrap exec_command in a JSON-quoted JS literal.
+    let code = args.get("code").and_then(Value::as_str)?;
+    if !code.contains("exec_command") {
+        return None;
+    }
+    let tail = code
+        .split_once("cmd:")
+        .or_else(|| code.split_once("\"cmd\":"))?
+        .1
+        .trim_start();
+    serde_json::Deserializer::from_str(tail)
+        .into_iter::<String>()
+        .next()?
+        .ok()
+}
+
+// Redact the remainder after a credential-like flag or assignment. This is
+// best-effort filtering, so commands are truncated and outputs are never stored.
+fn display_command(command: &str) -> String {
+    let mut offset = 0;
+    for word in command.split_whitespace() {
+        let start = offset + command[offset..].find(word).unwrap_or(0);
+        let lower = word.to_ascii_lowercase();
+        let sensitive = [
+            "password",
+            "passwd",
+            "token",
+            "secret",
+            "api_key",
+            "api-key",
+            "authorization",
+            "credential",
+            "cookie",
+            "private_key",
+            "bearer",
+            "sk-",
+            "ghp_",
+            "github_pat_",
+            "eyj",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+        if sensitive || word.contains('=') || word.contains('?') || word.contains("://") {
+            return format!("{}[redacted]", &command[..start])
+                .chars()
+                .take(2000)
+                .collect();
+        }
+        offset = start + word.len();
+    }
+    command.chars().take(2000).collect()
+}
+
+fn tool_command_summary(item: &Value) -> Option<String> {
+    command_summary(&tool_command(item)?)
+}
+
+// Only expose identifiers from tool metadata. Arguments and results may contain secrets.
+fn tool_event_label(item: &Value) -> Option<String> {
+    let kind = item.get("type")?.as_str()?;
+    if !matches!(kind, "tool_call" | "mcp_tool_call" | "function_call") {
+        return None;
+    }
+    let identifier = |value: &Value| {
+        value.as_str().and_then(|s| {
+            let clean: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .take(100)
+                .collect();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        })
+    };
+    let name = item
+        .get("tool")
+        .and_then(identifier)
+        .or_else(|| item.get("tool_name").and_then(identifier))
+        .or_else(|| item.get("name").and_then(identifier))
+        .or_else(|| {
+            item.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(identifier)
+        });
+    let server = item.get("server").and_then(identifier);
+    if name.as_deref() == Some("exec") || name.as_deref() == Some("exec_command") {
+        if let Some(command) = tool_command_summary(item) {
+            return Some(format!("Completed tool call: {command}"));
+        }
+    }
+    Some(match (server, name) {
+        (Some(server), Some(name)) => format!("Completed tool call: {server}.{name}"),
+        (_, Some(name)) => format!("Completed tool call: {name}"),
+        _ => "Completed tool call (name unavailable)".into(),
+    })
+}
+
 fn quota_error(s: &str) -> bool {
     let s = s.to_lowercase();
     [
@@ -85,7 +228,7 @@ pub async fn execute(context: Execution<'_>) -> Outcome {
     builder_prompt.push_str("\nIn your final report use Markdown headings for Implemented, Decisions, Verification, and Remaining risks. Distinguish observed results from assumptions.");
     let run = timeout(
         Duration::from_secs(cfg.provider.timeout_secs),
-        run_codex(cfg, db, task, model, worktree, &builder_prompt, false),
+        run_codex(cfg, db, task, model, worktree, &builder_prompt, "builder"),
     )
     .await;
     match run {
@@ -105,14 +248,20 @@ pub async fn execute(context: Execution<'_>) -> Outcome {
                     }
                 }
                 match run_gates(cfg, profile, db, task, worktree).await {
-                    Ok(()) => {
+                    Ok(gates) => {
                         if profile.review_rounds == 0 {
                             Outcome::Review(format!(
                                 "{summary}\nConfigured gates passed; human review still required."
                             ))
                         } else {
                             let review = independent_review(
-                                cfg, profile, contract, db, task, model, worktree,
+                                cfg,
+                                profile,
+                                contract,
+                                db,
+                                task,
+                                model,
+                                (worktree, &gates),
                             )
                             .await;
                             if let Some(dir) = documents {
@@ -159,10 +308,11 @@ async fn preparation_step(
     model: &str,
     worktree: &Path,
     prompt: &str,
+    stage: &str,
 ) -> Result<String, Outcome> {
     match timeout(
         Duration::from_secs(cfg.provider.timeout_secs),
-        run_codex(cfg, db, task, model, worktree, prompt, true),
+        run_codex(cfg, db, task, model, worktree, prompt, stage),
     )
     .await
     {
@@ -186,6 +336,11 @@ async fn prepare_brief(
 ) -> Result<String, Outcome> {
     if task.attempts > 0 {
         if let Ok(Some((research, brief))) = artifacts::previous_brief(state, task.id) {
+            if brief.trim_start().starts_with("NEEDS_HUMAN") {
+                return Err(Outcome::Blocked(format!(
+                    "Implementation brief needs a human decision.\n{brief}"
+                )));
+            }
             if artifacts::write(dir, "research.md", &research).is_err()
                 || artifacts::write(dir, "brief.md", &brief).is_err()
             {
@@ -205,7 +360,16 @@ async fn prepare_brief(
         task.id, task.title, task.objective, task.acceptance,
         task.summary.as_deref().unwrap_or("None")
     );
-    let research = preparation_step(cfg, db, task, model, worktree, &research_prompt).await?;
+    let research = preparation_step(
+        cfg,
+        db,
+        task,
+        model,
+        worktree,
+        &research_prompt,
+        "researcher",
+    )
+    .await?;
     if let Err(error) = artifacts::write(dir, "research.md", &research) {
         return Err(Outcome::Blocked(format!(
             "Saving research failed: {error:#}"
@@ -216,7 +380,7 @@ async fn prepare_brief(
         "Prepare an implementation brief for task #{}: {}.\nObjective: {}\nAcceptance: {}\nRepository research follows.\n{}\nReturn concise Markdown instructions for a coding worker. Preserve the original scope and decisions. Include investigation, focused implementation, meaningful verification, and material uncertainties. Do not edit files or invent acceptance criteria. If a material product, architecture, security, or compatibility decision remains unresolved, start the first line with NEEDS_HUMAN and explain the decision. Otherwise start with a Markdown heading.",
         task.id, task.title, task.objective, task.acceptance, research
     );
-    let brief = preparation_step(cfg, db, task, model, worktree, &brief_prompt).await?;
+    let brief = preparation_step(cfg, db, task, model, worktree, &brief_prompt, "planner").await?;
     if let Err(error) = artifacts::write(dir, "brief.md", &brief) {
         return Err(Outcome::Blocked(format!("Saving brief failed: {error:#}")));
     }
@@ -234,20 +398,72 @@ async fn independent_review(
     db: &Db,
     task: &Task,
     model: &str,
-    worktree: &Path,
+    review: (&Path, &[String]),
 ) -> Outcome {
-    let _ = db.event(Some(task.id), "Starting independent read-only review");
-    let prompt = format!(
-        "Independently review task #{}: {}.\nObjective: {}\nAcceptance: {}\nProject contract: {}\nInspect the actual worktree diff, including untracked files, and relevant tests. Do not modify files. Identify concrete defects or missing acceptance criteria. Return only a JSON object with verdict (pass, changes, or blocked) and findings (an array of concise strings).",
-        task.id, task.title, task.objective, task.acceptance, contract
+    let (worktree, gates) = review;
+    let _ = db.event(Some(task.id), "Preparing isolated reviewer test checkout");
+    let evidence = match crate::workspace::review_diff(&cfg.project.repo, task).await {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            return Outcome::Blocked(format!("Could not collect review evidence: {error:#}"))
+        }
+    };
+    let Some(base) = evidence["base"].as_str() else {
+        return Outcome::Blocked("Review base is unavailable.".into());
+    };
+    let sandbox = match crate::workspace::ReviewSandbox::create(worktree, base).await {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            return Outcome::Blocked(format!(
+                "Could not prepare isolated review checkout: {error:#}"
+            ))
+        }
+    };
+    let _ = db.event(
+        Some(task.id),
+        "Starting independent review in isolated test checkout",
     );
+    let gate_evidence = review_gate_evidence(gates);
+    let prompt = format!(
+        "Independently review task #{}: {}.\nObjective: {}\nAcceptance: {}\nProject contract: {}\nHost verification evidence: {}\nSeparate the scope of each passed host gate from acceptance criteria it does not cover. Check current source and tests for coverage. Return changes for concrete, actionable defects or missing tests that the builder can address. Reserve blocked for an external obstacle requiring human intervention. Do not block on an old checkpoint or sandbox browser launch when the current host browser gate passed.\nInspect the checkout diff against HEAD, including untracked files, and relevant tests. This is a disposable copy. You may write temporary files and install dependencies in this checkout only to run tests. Use .excude-review-tmp for temporary test output and ignored directories such as node_modules for dependencies. Do not edit source files, change acceptance criteria, or access the original worktree. Report actual test results and any checks you could not run. Identify concrete defects or missing acceptance criteria. Return only a JSON object with verdict (pass, changes, or blocked) and findings (an array of concise strings).",
+        task.id, task.title, task.objective, task.acceptance, contract, gate_evidence
+    );
+    let prompt = format!("{prompt}\nIf there is a reusable lesson supported by evidence, optionally include a lesson object in the verdict JSON with title, expected, actual, cause, next_time, evidence, and confidence (suspected, confirmed, or verified). Omit it when there is no useful lesson. State uncertainty about causes explicitly.");
     let review = timeout(
         Duration::from_secs(cfg.provider.timeout_secs),
-        run_codex(cfg, db, task, model, worktree, &prompt, true),
+        run_codex(cfg, db, task, model, &sandbox.path(), &prompt, "reviewer"),
     )
     .await;
+    if let Err(error) = sandbox.verify().await {
+        return Outcome::Blocked(format!(
+            "Reviewer changed source in the isolated checkout; review rejected: {error:#}"
+        ));
+    }
     match review {
         Ok(Ok(Outcome::Review(message))) => {
+            // Proposals are advisory and remain scoped to this task until an operator activates them.
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
+                if let Some(proposal) = value.get("lesson") {
+                    match serde_json::from_value::<crate::lessons::LessonProposal>(proposal.clone())
+                    {
+                        Ok(proposal) => match db.insert_lesson(&proposal.for_task(task)) {
+                            Ok(id) => {
+                                let _ = db.event(Some(task.id), &format!("Lesson #{id} proposed"));
+                            }
+                            Err(error) => {
+                                let _ = db.event(
+                                    Some(task.id),
+                                    &format!("Lesson proposal rejected: {error}"),
+                                );
+                            }
+                        },
+                        Err(error) => {
+                            let _ = db
+                                .event(Some(task.id), &format!("Invalid lesson proposal: {error}"));
+                        }
+                    }
+                }
+            }
             review_decision(&message, task.attempts + 1, profile.review_rounds)
         }
         Ok(Ok(other)) => other,
@@ -255,6 +471,13 @@ async fn independent_review(
         Err(_) => Outcome::Interrupted(
             "Independent review timed out; inspect worker processes before retrying.".into(),
         ),
+    }
+}
+fn review_gate_evidence(gates: &[String]) -> String {
+    if gates.is_empty() {
+        "No configured host gates passed for this task.".to_owned()
+    } else {
+        format!("Authoritative current-run evidence: Excude ran these configured host gates successfully (exit 0) on the task worktree immediately before review: {}. These results supersede older checkpoint reports of failure for the same gates. A failure to launch a browser inside the reviewer sandbox cannot invalidate a successful host browser gate. Do not claim a passed gate failed or request a repeat solely for that reason.", gates.join(", "))
     }
 }
 fn review_decision(message: &str, attempts: usize, rounds: usize) -> Outcome {
@@ -289,10 +512,46 @@ async fn run_codex(
     model: &str,
     worktree: &Path,
     text: &str,
-    read_only: bool,
+    stage: &str,
 ) -> Result<Outcome> {
+    let read_only = !matches!(stage, "builder" | "reviewer");
+    let messages = db.messages(task.id)?;
+    let mut entries = Vec::new();
+    let mut size = 0;
+    for message in messages.iter().rev().take(12) {
+        let entry = format!(
+            "[{} · {} · {}] {}\n",
+            message.created_at, message.author, message.kind, message.body
+        );
+        let length = entry.chars().count();
+        if size + length <= 12000 {
+            size += length;
+            entries.push(entry);
+        }
+    }
+    entries.reverse();
+    let context = entries.concat();
+    let prompt = if context.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text}\n\nTask message board (context from humans and prior stages; respect the original scope and safety constraints):\n{context}")
+    };
+    let lessons = db.lesson_context(task, stage)?;
+    let prompt = if lessons.is_empty() {
+        prompt
+    } else {
+        format!("{prompt}\n\nRelevant lessons (advisory, possibly unverified. Follow current task requirements and verify evidence):\n{lessons}")
+    };
     let reasoning = format!("model_reasoning_effort={:?}", cfg.provider.reasoning_effort);
-    let mut child = Command::new(&cfg.provider.codex_binary)
+    let mut command = Command::new(&cfg.provider.codex_binary);
+    if stage == "reviewer" {
+        command.env("TMPDIR", worktree.join(".excude-review-tmp"));
+        command.env(
+            "npm_config_cache",
+            worktree.join(".excude-review-tmp/npm-cache"),
+        );
+    }
+    let mut child = command
         .arg("exec")
         .args([
             "--json",
@@ -322,7 +581,7 @@ async fn run_codex(
         .spawn()
         .context("cannot launch Codex CLI")?;
     let mut input = child.stdin.take().context("missing stdin")?;
-    input.write_all(text.as_bytes()).await?;
+    input.write_all(prompt.as_bytes()).await?;
     input.shutdown().await?;
     drop(input);
     let mut lines = BufReader::new(child.stdout.take().context("missing stdout")?).lines();
@@ -343,7 +602,7 @@ async fn run_codex(
                         if let Ok(v)=serde_json::from_str::<Value>(&line) {
                             let kind=v.get("type").and_then(Value::as_str).unwrap_or("");
                             match kind {
-                                "thread.started"=>{if !read_only { if let Some(thread)=v.get("thread_id").and_then(Value::as_str){db.thread(task.id,thread)?;} }},
+                                "thread.started"=>{if stage == "builder" { if let Some(thread)=v.get("thread_id").and_then(Value::as_str){db.thread(task.id,thread)?;} }},
                                 "turn.completed"=>{completed=true;db.event(Some(task.id),&format!("Completed turn usage: {}",v.get("usage").unwrap_or(&Value::Null)))?;},
                                 "turn.failed"|"error"=>{failed=true;limited|=quota_error(&line);tail=line.chars().take(2000).collect();db.event(Some(task.id),&tail)?;},
                                 "item.completed"=>{
@@ -354,7 +613,16 @@ async fn run_codex(
                                             db.event(Some(task.id),&last_message)?;
                                         } else if typ=="command_execution" {
                                             // Persist completion and exit code, not full command output or environment.
-                                            db.event(Some(task.id),&format!("Command ended; exit code: {}",item.get("exit_code").unwrap_or(&Value::Null)))?;
+                                            let command=item.get("command").and_then(Value::as_str).and_then(command_summary);
+                                            let label=command.map(|c|format!("Command {c} ended")).unwrap_or_else(||"Command ended".into());
+                                            let message=format!("{label}; exit code: {}",item.get("exit_code").unwrap_or(&Value::Null));
+                                            if let Some(command)=item.get("command").and_then(Value::as_str) {
+                                                db.event_with_detail(task.id,&message,&display_command(command))?;
+                                            } else { db.event(Some(task.id),&message)?; }
+                                        } else if let Some(label)=tool_event_label(item) {
+                                            if let Some(command)=tool_command(item) {
+                                                db.event_with_detail(task.id,&label,&display_command(&command))?;
+                                            } else { db.event(Some(task.id),&label)?; }
                                         } else {db.event(Some(task.id),&format!("Completed {typ}"))?;}
                                     }
                                 }
@@ -396,6 +664,15 @@ async fn run_codex(
             status.code()
         )));
     }
+    if !last_message.trim().is_empty() {
+        let kind = if last_message.trim_start().starts_with("NEEDS_HUMAN") {
+            "question"
+        } else {
+            "handoff"
+        };
+        let excerpt: String = last_message.chars().take(4000).collect();
+        db.add_message(task.id, stage, kind, &excerpt)?;
+    }
     Ok(Outcome::Review(if last_message.is_empty() {
         "Codex turn completed. Inspect actual diff and tests.".into()
     } else {
@@ -408,10 +685,18 @@ pub async fn run_gates(
     db: &Db,
     task: &Task,
     worktree: &Path,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let id = task.id;
+    let mut passed = Vec::new();
     for gate in &profile.gates {
         if !gate.roles.is_empty() && !gate.roles.contains(&task.role) {
+            continue;
+        }
+        if gate
+            .when_exists
+            .as_ref()
+            .is_some_and(|path| !worktree.join(path).is_file())
+        {
             continue;
         }
         db.event(Some(id), &format!("Running gate {}", gate.name))?;
@@ -465,14 +750,109 @@ pub async fn run_gates(
             anyhow::bail!("{} exited {:?}\n{}", gate.name, status.status.code(), tail);
         }
         db.event(Some(id), &format!("Passed gate {}", gate.name))?;
+        passed.push(gate.name.clone());
     }
-    Ok(())
+    Ok(passed)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_activity_omits_arguments() {
+        use serde_json::json;
+        assert_eq!(
+            super::command_summary("git status --secret=abc").as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            super::command_summary("cargo test --token abc").as_deref(),
+            Some("cargo test")
+        );
+        assert!(super::command_summary("unknown-secret-command").is_none());
+        assert_eq!(
+            super::display_command("git status\ngit diff --short"),
+            "git status\ngit diff --short"
+        );
+        assert_eq!(
+            super::display_command("curl --token abc --verbose"),
+            "curl [redacted]"
+        );
+        assert_eq!(super::display_command("KEY=secret npm test"), "[redacted]");
+        assert_eq!(super::tool_command(&json!({"arguments":{"code":"text(await tools.exec_command({cmd:\"git status --short\"}))"}})).as_deref(), Some("git status --short"));
+
+        assert_eq!(
+            super::tool_event_label(&json!({"type":"tool_call", "name":"exec", "arguments":{"cmd":"git diff private.txt"}})).as_deref(),
+            Some("Completed tool call: git diff")
+        );
+    }
+    #[test]
+    fn tool_activity_names_tools_without_recording_arguments() {
+        use serde_json::json;
+        assert_eq!(
+            super::tool_event_label(&json!({
+                "type": "mcp_tool_call", "server": "docs", "tool": "search",
+                "arguments": {"token": "secret"}
+            }))
+            .as_deref(),
+            Some("Completed tool call: docs.search")
+        );
+        assert_eq!(
+            super::tool_event_label(&json!({"type": "tool_call", "function": {"name": "lookup"}}))
+                .as_deref(),
+            Some("Completed tool call: lookup")
+        );
+        assert_eq!(
+            super::tool_event_label(&json!({"type": "tool_call"})).as_deref(),
+            Some("Completed tool call (name unavailable)")
+        );
+        assert!(super::tool_event_label(&json!({"type": "agent_message"})).is_none());
+    }
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_gate_evidence_only_includes_executed_checks() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (cfg, mut profile, _) =
+            crate::config::load(&root, std::path::Path::new("config/factory.toml")).unwrap();
+        let dir = std::env::temp_dir().join(format!("excude-gates-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        profile.gates = vec![
+            crate::config::Gate {
+                name: "Executed".into(),
+                roles: vec![],
+                program: "sh".into(),
+                args: vec!["-c".into(), "exit 0".into()],
+                when_exists: None,
+            },
+            crate::config::Gate {
+                name: "Skipped".into(),
+                roles: vec![],
+                program: "sh".into(),
+                args: vec!["-c".into(), "exit 1".into()],
+                when_exists: Some("missing".into()),
+            },
+        ];
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let id = db
+            .add(crate::db::NewTask {
+                title: "Gate test".into(),
+                role: "qa".into(),
+                objective: "Check".into(),
+                acceptance: "Pass".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        let task = db.get(id).unwrap();
+        assert_eq!(
+            super::run_gates(&cfg, &profile, &db, &task, &dir)
+                .await
+                .unwrap(),
+            vec!["Executed"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn preparation_build_review_produces_handover_documents() {
@@ -493,9 +873,13 @@ elif prompt.startswith("Independently review"):
     stage, message = "review", json.dumps({"verdict": "pass", "findings": []})
 else:
     stage, message = "build", "## Implemented\nChange complete"
+if "Keep API stable" in prompt:
+    with pathlib.Path(".excude-review-tmp/board-trace" if stage == "review" else "board-trace").open("a") as f:
+        f.write(stage + "\n")
 mode = sys.argv[sys.argv.index("-s") + 1]
-with pathlib.Path("trace").open("a") as f:
-    f.write(stage + ":" + mode + "\n")
+if stage != "review":
+    with pathlib.Path("trace").open("a") as f:
+        f.write(stage + ":" + mode + "\n")
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": message}}))
 print(json.dumps({"type": "turn.completed"}))
 "####,
@@ -522,6 +906,32 @@ print(json.dumps({"type": "turn.completed"}))
                 dependencies: vec![],
             })
             .unwrap();
+        db.add_message(id, "human", "decision", "Keep API stable")
+            .unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Initial",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        cfg.project.repo = root.clone();
+        db.workspace(id, root.to_str().unwrap(), "main").unwrap();
         let task = db.get(id).unwrap();
         let dir = artifacts::new_run(&root, id).unwrap();
         let result = execute(Execution {
@@ -539,8 +949,16 @@ print(json.dumps({"type": "turn.completed"}))
         assert!(matches!(result, Outcome::Review(_)));
         assert_eq!(
             std::fs::read_to_string(root.join("trace")).unwrap(),
-            "research:read-only\nbrief:read-only\nbuild:workspace-write\nreview:read-only\n"
+            "research:read-only\nbrief:read-only\nbuild:workspace-write\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join("board-trace")).unwrap(),
+            "research\nbrief\nbuild\n"
+        );
+        let messages = db.messages(id).unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].author, "human");
+        assert_eq!(messages[4].author, "reviewer");
         for name in ["research.md", "brief.md", "builder.md", "review.md"] {
             assert!(dir.join(name).is_file(), "{name}");
         }
@@ -576,6 +994,17 @@ print(json.dumps({"type": "turn.completed"}))
         assert!(trace.ends_with("research:read-only\nbrief:read-only\n"));
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn review_evidence_distinguishes_current_host_checks_from_old_reports() {
+        let evidence = super::review_gate_evidence(&["Browser smoke".to_owned()]);
+        assert!(evidence.contains("Browser smoke"));
+        assert!(evidence.contains("supersede older checkpoint reports"));
+        assert!(evidence.contains("sandbox cannot invalidate"));
+        let empty = super::review_gate_evidence(&[]);
+        assert!(empty.contains("No configured host gates passed"));
+        assert!(!empty.contains("Authoritative current-run evidence"));
+    }
+
     #[test]
     fn review_reworks_within_budget_and_escalates_afterward() {
         let changes = r#"{"verdict":"changes","findings":["Missing validation"]}"#;

@@ -13,7 +13,7 @@
 <body>
   <header class="topbar">
     <a class="brand" href="./"><img class="brand-logo" src="../assets/excude-mark.svg" alt=""><span>Excude<span class="brand-sub">Software factory</span></span></a>
-    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button id="new-task" class="primary">+ New task</button></div>
+    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-lessons">Lessons</button><button id="new-task" class="primary">+ New task</button></div>
   </header>
   <main class="shell">
     <section class="heading"><div><div class="eyebrow" id="profile">Factory</div><h1 id="project">Operations</h1><p id="subtitle">Task orchestration and usage monitoring</p></div><span id="dispatch-label" class="status-label"><i></i> Connecting</span></section>
@@ -28,7 +28,10 @@
       <article class="panel tasks-panel">
         <div class="section-header"><div><h2>Task queue</h2><p>Dispatch order follows priority and dependencies.</p></div><span class="count" id="task-count">0 tasks</span></div>
         <nav id="filters" aria-label="Filter tasks"><button class="active" data-filter="all">All</button><button data-filter="running">Running</button><button data-filter="queued">Queued</button><button data-filter="review">Review</button><button data-filter="issues">Issues</button><button data-filter="completed">Done</button></nav>
-        <div class="tasks-table-wrap"><table><thead><tr><th>Task</th><th>Status</th><th>Model</th><th>Priority</th></tr></thead><tbody id="task-list"></tbody></table></div>
+        <div class="queue-sort"><label for="task-sort">Sort by</label>
+          <select id="task-sort"><option value="id">Task ID</option><option value="priority">Priority</option><option value="status">Status</option></select>
+        </div>
+        <div class="tasks-table-wrap" tabindex="0" aria-label="Scrollable task queue"><table><thead><tr><th>Task</th><th>Status</th><th>Model</th><th>Priority</th></tr></thead><tbody id="task-list"></tbody></table></div>
         <div class="empty" id="empty" hidden>No tasks match this filter.</div>
       </article>
       <aside class="panel usage-panel">
@@ -47,6 +50,8 @@
       <article class="panel details-panel"><div class="section-header"><div><h2>Task inspector</h2><p id="detail-caption">Select a task to inspect.</p></div></div><div id="task-details" class="empty">No task selected.</div>
         <section id="handover-panel" hidden>
           <div class="document-toolbar"><h3>Task documents</h3>
+            <label for="document-round">Run</label>
+            <select id="document-round"></select>
             <label for="document-select" class="sr-only">Select document</label>
             <select id="document-select"></select>
             <button id="refresh-documents" class="secondary small">Refresh</button>
@@ -62,6 +67,12 @@
           <pre id="diff-status" class="diff-view"></pre>
           <details id="patch-details" open><summary>View patch</summary><div id="diff-patch" class="patch-view"></div></details>
         </section>
+        <section id="verification-panel" hidden>
+          <h3>Host verification</h3>
+          <p>Run configured checks in a disposable checkout. Project scripts run with host privileges.</p>
+          <button type="button" id="run-verification" class="secondary">Run host verification</button>
+          <div id="verification-results" aria-live="polite"></div>
+        </section>
         <section id="rework-feedback" hidden>
           <label for="feedback">Rework instructions</label>
           <textarea id="feedback" rows="3" maxlength="4000" placeholder="Describe what needs fixing before the next attempt."></textarea>
@@ -69,10 +80,38 @@
         <p id="integration-progress" role="status" hidden></p>
         <div id="review-actions" class="review-actions" aria-label="Task review actions" hidden></div>
       </article>
-      <article class="panel log-panel"><div class="section-header"><div><h2>Activity</h2><p id="log-caption">Most recent factory events</p></div><button id="show-global" class="secondary small">All events</button></div><div id="events" class="events" aria-live="off"></div></article>
+      <article class="panel log-panel">
+        <div class="section-header"><div><h2>Activity</h2><p id="log-caption">Most recent factory events</p></div><button id="show-global" class="secondary small">All events</button></div>
+        <nav class="activity-tabs" aria-label="Activity views">
+          <button type="button" id="activity-tab" aria-pressed="true">Events</button>
+          <button type="button" id="messages-tab" aria-pressed="false">Messages</button>
+        </nav>
+        <div id="events" class="events" aria-live="off"></div>
+        <section id="message-board" hidden>
+          <p class="board-help">Messages reach the next worker checkpoint or retry.</p>
+          <div id="message-thread" class="message-thread" aria-live="polite"></div>
+          <details id="message-composer" class="message-composer">
+            <summary>Write a message</summary>
+          <form id="message-form">
+            <label for="message-kind">Message type</label>
+            <select id="message-kind"><option value="note">Note</option><option value="decision">Decision</option><option value="answer">Answer</option></select>
+            <label for="message-body">Message to the task</label>
+            <textarea id="message-body" rows="3" maxlength="4000" required placeholder="Clarify a requirement or answer an agent question."></textarea>
+            <button class="primary" type="submit">Post message</button>
+          </form>
+          </details>
+        </section>
+      </article>
     </section>
     <footer><span>Local-first · Human-approved integration</span><span id="footer-mode"></span></footer>
   </main>
+
+  <dialog id="command-dialog" aria-labelledby="command-dialog-title">
+    <div class="dialog-heading"><div><h2 id="command-dialog-title">Command details</h2><p id="command-caption"></p></div>
+      <button type="button" id="close-command" class="secondary">Close</button></div>
+    <pre id="command-content" class="command-content"></pre>
+    <p class="board-help">Credential-like values may be redacted. Output is not recorded here.</p>
+  </dialog>
 
   <dialog id="document-dialog" aria-labelledby="document-dialog-title">
     <div class="dialog-heading">
@@ -81,6 +120,32 @@
     </div>
     <button type="button" id="document-back" class="secondary small" hidden>Back</button>
     <article id="linked-document" class="markdown-body"></article>
+  </dialog>
+
+  <dialog id="lessons-dialog" aria-labelledby="lessons-heading">
+    <div class="dialog-heading"><div><h2 id="lessons-heading">Lessons</h2><p>Reusable findings for future agent work.</p></div><button id="close-lessons" class="secondary">Close</button></div>
+    <div class="lesson-tools">
+      <label>Search <input id="lesson-search" placeholder="Search lessons"></label>
+      <label>Status <select id="lesson-filter"><option value="all">All</option><option value="proposed">Proposed</option><option value="active">Active</option><option value="retired">Retired</option></select></label>
+      <button id="new-lesson" class="secondary">Add lesson</button>
+    </div>
+    <p class="board-help">Proposals apply to their originating task. Activate one to share it across tasks.</p>
+    <div id="lesson-list" class="lesson-list" aria-live="polite"></div>
+    <form id="lesson-form" hidden>
+      <h3 id="lesson-form-title">Add lesson</h3>
+      <label>Title <input name="title" maxlength="200" required></label>
+      <label>Role or area <input name="role" maxlength="80" required placeholder="qa"></label>
+      <label>Task ID (optional) <input name="task_id" type="number" min="1"></label>
+      <label>What was supposed to happen? <textarea name="expected" maxlength="1500" required></textarea></label>
+      <label>What actually happened? <textarea name="actual" maxlength="1500" required></textarea></label>
+      <label>Why was there a gap? <textarea name="cause" maxlength="1500" required></textarea></label>
+      <label>What should change next time? <textarea name="next_time" maxlength="1500" required></textarea></label>
+      <label>Evidence <textarea name="evidence" maxlength="2000" required></textarea></label>
+      <div class="form-grid"><label>Confidence <select name="confidence"><option>suspected</option><option>confirmed</option><option>verified</option></select></label>
+      <label>Status <select name="status"><option>proposed</option><option>active</option><option>retired</option></select></label></div>
+      <p id="lesson-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" id="cancel-lesson" class="secondary">Cancel</button><button class="primary" type="submit">Save lesson</button></div>
+    </form>
   </dialog>
 
   <dialog id="task-dialog">

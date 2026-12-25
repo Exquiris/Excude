@@ -4,7 +4,7 @@ const esc = val => String(val ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&
 const preview = location.protocol === "file:" || new URLSearchParams(location.search).has("preview");
 const roles = ["planner","architect","native","qa","performance","integration"];
 const priorities = ["Low","Normal","High","Critical"];
-const mock = { project:"Example project",profile:"Native application",mode:"mock",roles,paused:false,max_workers:4,reserve_percent:10,
+const mock = { messages:[], lessons:[], project:"Example project",profile:"Native application",mode:"mock",roles,paused:false,max_workers:4,reserve_percent:10,
   quota:{source:"mock",windows:[{label:"5-hour allowance",remaining:68,reset_at:Date.now()/1000+9000},{label:"Weekly allowance",remaining:42,reset_at:Date.now()/1000+274000}]},
   tasks:[],events:[] };
 const sample = [
@@ -37,8 +37,18 @@ if(preview)setInterval(()=>{
     t.status="running";t.started=Date.now();t.attempts++;t.model=sol?"gpt-6.2-sol":"gpt-6-luna";event(t.id,"Mock worker started");slots--;
   }
 },1000);
-async function api(path,body){
+async function api(path,body,method){
   if(preview){
+    if(path==="/api/lessons"){
+      if(body===undefined)return {lessons:structuredClone(mock.lessons)};
+      const id=Math.max(0,...mock.lessons.map(l=>l.id))+1;
+      mock.lessons.unshift({...body,id,created_at:new Date().toISOString()});return {id};
+    }
+    const feedback=path.match(/^\/api\/lessons\/(\d+)\/feedback$/);
+    if(feedback){const item=mock.lessons.find(l=>l.id===Number(feedback[1]));if(!item)throw Error("Lesson not found");
+      const key=body.helpful?"helpful":"unhelpful";item[key]=(item[key]||0)+1;return {ok:true};}
+    const lesson=path.match(/^\/api\/lessons\/(\d+)$/);
+    if(lesson){const item=mock.lessons.find(l=>l.id===Number(lesson[1]));if(!item)throw Error("Lesson not found");Object.assign(item,body);return {ok:true};}
     if(path==="/api/dashboard"){mock.dispatch=demoDecision();mock.quota.observed_at=Date.now()/1000;return structuredClone(mock);}
     if(path==="/api/control"){mock.paused=body.paused;event(null,body.paused?"Dispatch paused":"Dispatch resumed");return {ok:true};}
     if(path==="/api/mock/quota"){mock.quota.windows.forEach(w=>w.remaining=body.remaining);event(null,"Mock quota: "+body.remaining+"%");return {ok:true};}
@@ -46,14 +56,22 @@ async function api(path,body){
       if(body.dependencies.some(id=>!mock.tasks.some(t=>t.id===id)))throw Error("Dependency does not exist");
       const id=Math.max(0,...mock.tasks.map(t=>t.id))+1;mock.tasks.push({...body,id,status:"queued",attempts:0});event(id,"Task queued");return {id};
     }
+    const board=path.match(/^\/api\/tasks\/(\d+)\/messages$/);
+    if(board){
+      const id=Number(board[1]);if(!mock.tasks.some(t=>t.id===id))throw Error("Task not found");
+      if(body===undefined)return structuredClone(mock.messages.filter(m=>m.task_id===id));
+      if(!["note","decision","answer"].includes(body.kind)||!body.body.trim()||body.body.length>4000)throw Error("Invalid message");
+      mock.messages.push({id:mock.messages.length+1,task_id:id,created_at:new Date().toISOString(),author:"human",kind:body.kind,body:body.body.trim()});
+      return {ok:true};
+    }
     const match=path.match(/^\/api\/tasks\/(\d+)\/(action|events)$/);
     if(match){const id=Number(match[1]),t=mock.tasks.find(t=>t.id===id);if(match[2]==="events")return mock.events.filter(e=>e.task_id===id);
       if(!t)throw Error("Task not found");t.status=({approve:"completed",retry:"queued",cancel:"cancelled",dispatch:"running"})[body.action];if(body.action==="retry")t.attempts=0;if(body.action==="dispatch"){t.status="running";t.started=Date.now();t.attempts++;}event(id,"Operator changed state to "+t.status);return {ok:true};}
   }
-  const res=await fetch(path,{method:body===undefined?"GET":"POST",headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+  const res=await fetch(path,{method:method||(body===undefined?"GET":"POST"),headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await res.json();if(!res.ok)throw Error(data.error||"Request failed");return data;
 }
-let data,selected=null,globalLog=true,filter="all",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null;
+let data,selected=null,globalLog=true,filter="all",taskSort="id",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null;
 function notice(message,error=false){const t=$("toast");t.textContent=message;t.classList.toggle("error",error);t.hidden=false;clearTimeout(notificationTimer);notificationTimer=setTimeout(()=>t.hidden=true,5000);}
 function statusBadge(s){return '<span class="badge badge-'+esc(s)+'">'+esc(s==="review"?"Needs review":s)+'</span>';}
 function remainingLabel(w){if(!w.reset_at)return "Reset unavailable";const diff=Math.max(0,Math.round(w.reset_at-Date.now()/1000));const days=Math.floor(diff/86400),hours=Math.floor(diff%86400/3600),mins=Math.floor(diff%3600/60);return "Reset in "+(days?days+"d ":"")+(hours?hours+"h ":"")+mins+"m";}
@@ -70,8 +88,13 @@ function render(){
   $("running").textContent=count("running");$("running-sub").textContent=data.dispatch.limit+" dispatch slots · "+data.max_workers+" configured";
   $("queued").textContent=count("queued");$("queued-sub").textContent=data.tasks.filter(t=>t.status==="queued"&&blocked(t)).length+" waiting for dependencies";
   $("review").textContent=count("review");$("completed").textContent=count("completed");$("task-count").textContent=data.tasks.length+" tasks";
-  $("task-list").innerHTML=[...data.tasks].sort((a,b)=>b.priority-a.priority||a.id-b.id).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status):t.status===filter)).map(t=>
+  const statusOrder=["blocked","failed","interrupted","review","running","queued","completed","cancelled"];
+  const compare=(a,b)=>taskSort==="priority"?b.priority-a.priority||a.id-b.id:
+    taskSort==="status"?(statusOrder.indexOf(a.status)+1||99)-(statusOrder.indexOf(b.status)+1||99)||a.id-b.id:a.id-b.id;
+  const focusedRow=document.activeElement?.closest("#task-list tr[data-id]")?.dataset.id;
+  $("task-list").innerHTML=[...data.tasks].sort(compare).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status):t.status===filter)).map(t=>
     '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(t.status)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
+  if(focusedRow)$("task-list").querySelector('tr[data-id="'+focusedRow+'"]')?.focus({preventScroll:true});
   $("empty").hidden=$("task-list").children.length>0;
   const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
   $("quota-windows").innerHTML=q.windows.map(w=>'<div class="window"><div class="window-label"><span>'+esc(w.label)+'</span><strong>'+esc(w.remaining)+'%</strong></div><div class="track"><div class="fill '+(w.remaining<=10?"danger":w.remaining<=40?"warn":"")+'" style="width:'+Math.min(100,Math.max(0,Number(w.remaining)))+'%"></div></div><div class="reset-label">'+esc(remainingLabel(w))+'</div></div>').join("")||'<div class="empty">No usable quota windows.</div>';
@@ -92,6 +115,7 @@ function renderDetail(){
   const t=data.tasks.find(x=>x.id===selected);
   if(!t){$("task-details").innerHTML='<div class="empty">Select a task in the queue.</div>';$("detail-caption").textContent="Select a task to inspect.";return;}
   $("review-evidence").hidden=!t.worktree;
+  $("verification-panel").hidden=!t.worktree||!["blocked","review","failed","interrupted"].includes(t.status);
   $("rework-feedback").hidden=!["review","blocked","failed","interrupted"].includes(t.status);
   const stateKey=t.id+":"+t.status+":"+t.attempts+":"+(t.worktree||"");
   if(evidenceId!==t.id){
@@ -99,11 +123,12 @@ function renderDetail(){
     $("handover-panel").hidden=false;
     $("document-content").textContent="Loading documents…";
     $("document-select").replaceChildren();
+    $("document-round").replaceChildren();
   }
   if(evidenceState!==stateKey){
     evidenceState=stateKey;
     void loadDocuments(t.id);
-    if(t.worktree)void loadDiff(t.id);
+    if(t.worktree){void loadDiff(t.id);void loadVerifications(t.id);}
   }
   $("detail-caption").textContent="Task #"+t.id+" · "+t.role;
   const buttons=t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
@@ -198,36 +223,45 @@ $("document-dialog").addEventListener("close",()=>{linkedTaskId=null;linkedHisto
 $("document-back").onclick=()=>{
   if(linkedHistory.length>1){linkedHistory.pop();renderLinkedDocument(linkedHistory.at(-1));}
 };
+function roundLabel(run,index){
+  if(run.id==="current")return "Current evidence";
+  const round=run.round??(documentRuns.length-index);
+  return "Round "+round+(index===0?" · Latest":"");
+}
+function showRun(runId,previousDocument=""){
+  const run=documentRuns.find(r=>r.id===runId);
+  const select=$("document-select"),tabs=$("document-tabs");
+  select.replaceChildren();tabs.replaceChildren();
+  if(!run)return;
+  const docs=[...run.documents].sort((a,b)=>(a.name==="handover.md"?-1:0)-(b.name==="handover.md"?-1:0));
+  for(const doc of docs){
+    const option=document.createElement("option");
+    option.value=run.id+":"+doc.name;option.textContent=doc.title;select.append(option);
+    const button=document.createElement("button");
+    button.type="button";button.className="secondary small";
+    button.textContent=doc.title;button.dataset.key=option.value;
+    button.onclick=()=>{select.value=option.value;showDocument(option.value);};tabs.append(button);
+  }
+  if(docs.some(d=>d.name===previousDocument))select.value=run.id+":"+previousDocument;
+  if(select.value)showDocument(select.value);
+}
 async function loadDocuments(id){
   try{
     const result=await api("/api/tasks/"+id+"/documents");
     if(evidenceId!==id)return;
+    const rounds=$("document-round"),previousRound=rounds.value,previousDoc=$("document-select").value.split(":")[1];
     documentRuns=result.runs;
-    const select=$("document-select"),previous=select.value;
-    select.replaceChildren();
-    for(const run of documentRuns){
-      const docs=[...run.documents].sort((a,b)=>(a.name==="handover.md"?-1:0)-(b.name==="handover.md"?-1:0));
-      for(const doc of docs){
-        const option=document.createElement("option");
-        option.value=run.id+":"+doc.name;
-        option.textContent=doc.title+(documentRuns.length>1?" · run "+run.id.slice(-6):"");
-        select.append(option);
-      }
-    }
-    if([...select.options].some(o=>o.value===previous))select.value=previous;
-    const tabs=$("document-tabs");
-    tabs.replaceChildren();
-    for(const option of select.options){
-      const button=document.createElement("button");
-      button.type="button";button.className="secondary small";
-      button.textContent=option.textContent;button.dataset.key=option.value;
-      button.onclick=()=>{select.value=option.value;showDocument(option.value);};
-      tabs.append(button);
-    }
-    if(select.value)showDocument(select.value);
-    else $("document-content").textContent="No documents recorded.";
+    rounds.replaceChildren();
+    documentRuns.forEach((run,index)=>{
+      const option=document.createElement("option");
+      option.value=run.id;option.textContent=roundLabel(run,index);rounds.append(option);
+    });
+    if(documentRuns.some(r=>r.id===previousRound))rounds.value=previousRound;
+    showRun(rounds.value,previousDoc);
+    if(!documentRuns.length)$("document-content").textContent="No documents recorded.";
   }catch(error){if(evidenceId===id)$("document-content").textContent=error.message;}
 }
+$("document-round").onchange=e=>showRun(e.target.value,$("document-select").value.split(":")[1]);
 $("document-select").onchange=e=>showDocument(e.target.value);
 $("refresh-documents").onclick=()=>{if(selected!==null)void loadDocuments(selected);};
 async function loadDiff(id){
@@ -240,12 +274,134 @@ async function loadDiff(id){
   }catch(error){if(evidenceId===id)$("diff-status").textContent=error.message;}
 }
 $("load-diff").onclick=()=>{if(selected!==null)void loadDiff(selected);};
-async function renderEvents(){
-  $("log-caption").textContent=globalLog||selected===null?"Most recent factory events":"Task #"+selected+" events";
-  const events=globalLog||selected===null?data.events:await api("/api/tasks/"+selected+"/events");
-  $("events").innerHTML=events.map(e=>'<div class="event"><time datetime="'+esc(e.created_at)+'">'+esc(new Date(e.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))+'</time><div>'+(e.task_id?'<strong>Task #'+esc(e.task_id)+'</strong>':"<strong>Factory</strong>")+'<p>'+esc(e.message)+'</p></div></div>').join("")||'<div class="empty">No events yet.</div>';
+let verifyingTask=null;
+async function loadVerifications(id){
+  try{
+    const result=await api("/api/tasks/"+id+"/verifications");
+    if(selected!==id)return;
+    const runs=result.runs||[];
+    $("verification-results").innerHTML=runs.map(run=>{
+      const current=run.fingerprint===result.current_fingerprint;
+      return '<div class="verification-result"><strong>'+esc(run.status)+'</strong> · '+esc(current?"Current source":"Older source")+' · '+esc(messageTime(run.created_at))+'<p>'+esc(run.report)+'</p></div>';
+    }).join("")||'<p class="board-help">No host verification recorded.</p>';
+  }catch(error){if(selected===id)$("verification-results").textContent=error.message;}
 }
-async function refresh(){if(busy)return;busy=true;try{data=await api("/api/dashboard");if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await renderEvents();}catch(e){notice(e.message,true);}finally{busy=false;}}
+$("run-verification").onclick=async()=>{
+  const id=selected;
+  if(id===null||verifyingTask!==null)return;
+  if(!confirm("Run this task's configured gates on the host? Project scripts will execute in a disposable checkout and may install dependencies."))return;
+  verifyingTask=id;$("run-verification").disabled=true;
+  $("verification-results").textContent="Running host checks…";
+  try{
+    await api("/api/tasks/"+id+"/verifications",{confirm:true});
+    if(selected===id)await loadVerifications(id);
+  }catch(error){if(selected===id)$("verification-results").textContent=error.message;}
+  finally{verifyingTask=null;$("run-verification").disabled=false;}
+};
+let boardTask=null, boardSignature="", boardRequest=0, activityView="events";
+function showActivityView(view){
+  activityView=view;
+  $("events").hidden=view!=="events";
+  $("message-board").hidden=view!=="messages"||selected===null;
+  $("show-global").hidden=view!=="events";
+  $("activity-tab").setAttribute("aria-pressed",String(view==="events"));
+  $("messages-tab").setAttribute("aria-pressed",String(view==="messages"));
+  $("log-caption").textContent=view==="messages"?(selected===null?"Select a task":"Task #"+selected+" messages"):(globalLog||selected===null?"Most recent factory events":"Task #"+selected+" events");
+}
+$("activity-tab").onclick=()=>showActivityView("events");
+$("messages-tab").onclick=()=>{showActivityView("messages");void loadBoard();};
+function reviewMessage(body){
+  try{
+    const value=JSON.parse(body);
+    if(value && typeof value.verdict==="string" && Array.isArray(value.findings))
+      return {verdict:value.verdict,findings:value.findings.filter(f=>typeof f==="string")};
+  }catch{}
+  return null;
+}
+function messagePreview(body){
+  return String(body).split("\n")
+    .filter(line=>line.trim()&&!/^\s*(?:#{1,6}\s|`{3}|[-*_]{3,}\s*$)/.test(line))
+    .join(" ").replace(/^\s*[-*+]\s+/,"").replace(/\*\*|__|`/g,"")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/\s+/g," ").trim();
+}
+function messageTime(value){
+  const date=new Date(value);
+  if(Number.isNaN(date.getTime()))return "";
+  return date.toLocaleDateString()===new Date().toLocaleDateString()
+    ?date.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})
+    :date.toLocaleDateString([],{month:"short",day:"numeric"})+" "+date.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+}
+const boardDrafts=new Map();
+async function loadBoard(){
+  const id=selected;
+  showActivityView(activityView);
+  if(id===null)return;
+  if(boardTask!==id){
+    if(boardTask!==null)boardDrafts.set(boardTask,{body:$("message-body").value,kind:$("message-kind").value});
+    boardTask=id;boardSignature="";
+    const draft=boardDrafts.get(id);
+    $("message-body").value=draft?.body||"";$("message-kind").value=draft?.kind||"note";
+    $("message-composer").open=Boolean(draft?.body);
+    $("message-thread").textContent="Loading messages…";
+  }
+  const request=++boardRequest;
+  try{
+    const messages=await api("/api/tasks/"+id+"/messages");
+    if(selected!==id||request!==boardRequest)return;
+    const signature=JSON.stringify(messages);
+    if(signature===boardSignature)return;
+    boardSignature=signature;
+    const expanded=new Set([...$("message-thread").querySelectorAll("details[open]")].map(d=>d.dataset.id));
+    const ordered=[...messages].reverse();
+    $("message-thread").innerHTML=ordered.map(m=>{
+      const review=reviewMessage(m.body);
+      const preview=review?(review.findings[0]||"No findings reported."):messagePreview(m.body);
+      const author=m.author==="human"?"You":String(m.author).replace(/^./,c=>c.toUpperCase());
+      const verdict=review?'<span class="message-verdict verdict-'+esc(["pass","changes","blocked"].includes(review.verdict)?review.verdict:"unknown")+'">'+esc(review.verdict)+'</span>':"";
+      return '<details class="board-message" data-id="'+esc(m.id)+'" '+(expanded.has(String(m.id))?"open":"")+'><summary><span class="message-meta"><strong>'+esc(author)+'</strong><span class="message-kind">'+esc(m.kind)+'</span>'+verdict+'<time datetime="'+esc(m.created_at)+'">'+esc(messageTime(m.created_at))+'</time></span><span class="board-preview">'+esc(preview.length>160?preview.slice(0,160)+"…":preview)+'</span></summary><div class="board-body markdown-body"></div></details>';
+    }).join("")||'<p class="empty">No messages yet. Start a discussion below.</p>';
+    $("message-thread").querySelectorAll(".board-message").forEach((card,index)=>{
+      const message=ordered[index],body=card.querySelector(".board-body"),review=reviewMessage(message.body);
+      if(review){
+        const heading=document.createElement("p");heading.textContent="Review verdict · "+review.verdict;body.append(heading);
+        if(review.findings.length){
+          const list=document.createElement("ul");
+          for(const finding of review.findings){const item=document.createElement("li");item.textContent=finding;list.append(item);}
+          body.append(list);
+        }
+      }else ExcudeRender.markdown(body,message.body);
+    });
+  }catch(error){if(selected===id&&request===boardRequest)$("message-thread").textContent="Could not load messages: "+error.message;}
+}
+$("message-form").onsubmit=async e=>{
+  e.preventDefault();const id=selected,body=$("message-body").value.trim(),kind=$("message-kind").value;
+  if(id===null||!body)return;
+  const button=e.target.querySelector("button");button.disabled=true;
+  try{
+    await api("/api/tasks/"+id+"/messages",{kind,body});
+    if(selected===id&&$("message-body").value.trim()===body){
+      $("message-body").value="";$("message-composer").open=false;
+    }
+    boardDrafts.delete(id);
+    await loadBoard();notice("Message posted");
+  }catch(error){notice(error.message,true);}finally{button.disabled=false;}
+};
+let visibleEvents=new Map();
+$("events").onclick=e=>{
+  const button=e.target.closest("[data-event-command]");if(!button)return;
+  const event=visibleEvents.get(button.dataset.eventCommand);if(!event?.detail)return;
+  $("command-caption").textContent=(event.task_id?"Task #"+event.task_id+" · ":"")+event.message;
+  $("command-content").textContent=event.detail;
+  $("command-dialog").showModal();
+};
+$("close-command").onclick=()=>$("command-dialog").close();
+async function renderEvents(){
+  if(activityView==="events")$("log-caption").textContent=globalLog||selected===null?"Most recent factory events":"Task #"+selected+" events";
+  const events=globalLog||selected===null?data.events:await api("/api/tasks/"+selected+"/events");
+  visibleEvents=new Map(events.map(e=>[String(e.id),e]));
+  $("events").innerHTML=events.map(e=>'<div class="event"><time datetime="'+esc(e.created_at)+'">'+esc(new Date(e.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))+'</time><div>'+(e.task_id?'<strong>Task #'+esc(e.task_id)+'</strong>':"<strong>Factory</strong>")+'<p>'+esc(e.message)+'</p>'+(e.detail?'<button type="button" class="secondary small" data-event-command="'+esc(e.id)+'">View command</button>':"")+'</div></div>').join("")||'<div class="empty">No events yet.</div>';
+}
+async function refresh(){if(busy)return;busy=true;try{data=await api("/api/dashboard");if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
 async function mutate(path,body){try{const result=await api(path,body);await refresh();return result;}catch(e){notice(e.message,true);throw e;}}
 $("pause").onclick=()=>{if(data)mutate("/api/control",{paused:!data.paused}).catch(()=>{});};
 $("new-task").onclick=()=>{$("task-form").reset();$("form-error").textContent="";$("task-dialog").showModal();};
@@ -257,8 +413,9 @@ $("task-form").onsubmit=async e=>{
   const submit=e.target.querySelector("[type=submit]");submit.disabled=true;
   try{const r=await api("/api/tasks",{title:f.get("title"),role:f.get("role"),priority:Number(f.get("priority")),objective:f.get("objective"),acceptance:f.get("acceptance"),dependencies:[...new Set(dependencies)]});selected=r.id;globalLog=false;filter="all";$("filters").querySelectorAll("button").forEach(b=>b.classList.toggle("active",b.dataset.filter==="all"));$("task-dialog").close();await refresh();notice("Task queued");}catch(err){$("form-error").textContent=err.message;}finally{submit.disabled=false;}
 };
+$("task-sort").onchange=e=>{taskSort=e.target.value;document.querySelector(".tasks-table-wrap").scrollTop=0;if(data)render();};
 $("filters").onclick=e=>{const b=e.target.closest("[data-filter]");if(!b)return;filter=b.dataset.filter;$("filters").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));if(data)render();};
-function selectRow(row){if(!row)return;selected=Number(row.dataset.id);globalLog=false;render();renderEvents().catch(e=>notice(e.message,true));}
+function selectRow(row){if(!row)return;selected=Number(row.dataset.id);globalLog=false;render();void loadBoard();renderEvents().catch(e=>notice(e.message,true));}
 $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));
 $("task-list").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();selectRow(e.target.closest("tr[data-id]"));}};
 $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if(!b||selected===null)return;const action=b.dataset.action;
@@ -272,4 +429,60 @@ $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if
 $("show-global").onclick=()=>{globalLog=true;if(data)renderEvents().catch(e=>notice(e.message,true));};
 $("mock-range").oninput=()=>{$("mock-value").textContent=$("mock-range").value+"%";};
 $("mock-apply").onclick=()=>mutate("/api/mock/quota",{remaining:Number($("mock-range").value)}).catch(()=>{});
+let lessonItems=[], editingLesson=null;
+const lessonFields=["title","role","task_id","expected","actual","cause","next_time","evidence","confidence","status"];
+function renderLessons(){
+  const query=$("lesson-search").value.trim().toLowerCase(), status=$("lesson-filter").value;
+  const items=lessonItems.filter(l=>(status==="all"||l.status===status)&&lessonFields.some(k=>String(l[k]??"").toLowerCase().includes(query)));
+  const list=$("lesson-list");list.replaceChildren();
+  if(!items.length){list.textContent="No matching lessons yet.";return;}
+  for(const l of items){
+    const card=document.createElement("article");card.className="lesson-card";
+    const heading=document.createElement("h3");heading.textContent="#"+l.id+" · "+l.title;card.append(heading);
+    const meta=document.createElement("p");meta.className="board-help";meta.textContent=l.status+" · "+l.confidence+" · "+l.role+(l.task_id?" · Task #"+l.task_id:"")+" · Used "+(l.uses||0)+" times · "+(l.helpful||0)+" helpful / "+(l.unhelpful||0)+" unhelpful";card.append(meta);
+    const details=document.createElement("details"), summary=document.createElement("summary");summary.textContent="Read lesson";details.append(summary);
+    for(const [key,label] of [["expected","Expected"],["actual","Actual"],["cause","Cause"],["next_time","Next time"],["evidence","Evidence"]]){
+      const p=document.createElement("p"), strong=document.createElement("strong");strong.textContent=label+": ";p.append(strong,document.createTextNode(l[key]));details.append(p);
+    }
+    card.append(details);
+    const actions=document.createElement("div");actions.className="lesson-actions";
+    const edit=document.createElement("button");edit.className="secondary small";edit.textContent="Edit";edit.onclick=()=>editLesson(l);actions.append(edit);
+    for(const [label,helpful] of [["Helpful",true],["Unhelpful",false]]){
+      const vote=document.createElement("button");vote.className="secondary small";vote.textContent=label;
+      vote.onclick=async()=>{vote.disabled=true;try{await api("/api/lessons/"+l.id+"/feedback",{helpful});await loadLessons();notice("Feedback recorded");}catch(e){notice(e.message,true);vote.disabled=false;}};
+      actions.append(vote);
+    }
+    if(l.task_id){const task=document.createElement("button");task.className="secondary small";task.textContent="View task";task.onclick=()=>{
+      $("lessons-dialog").close();selected=l.task_id;globalLog=false;render();void loadBoard();renderEvents().catch(e=>notice(e.message,true));
+    };actions.append(task);}
+    card.append(actions);list.append(card);
+  }
+}
+async function loadLessons(){
+  try{lessonItems=(await api("/api/lessons")).lessons;renderLessons();}
+  catch(e){$("lesson-list").textContent=e.message;}
+}
+function editLesson(lesson=null){
+  editingLesson=lesson?.id??null;
+  const form=$("lesson-form");form.reset();
+  for(const key of lessonFields)if(lesson)form.elements.namedItem(key).value=lesson[key]??"";
+  if(!lesson){form.elements.namedItem("status").value="active";form.elements.namedItem("role").value="general";}
+  $("lesson-form-title").textContent=lesson?"Edit lesson #"+lesson.id:"Add lesson";
+  $("lesson-error").textContent="";form.hidden=false;form.scrollIntoView({block:"nearest"});
+}
+$("open-lessons").onclick=()=>{$("lesson-form").hidden=true;$("lesson-search").value="";$("lesson-filter").value="all";$("lessons-dialog").showModal();void loadLessons();};
+$("close-lessons").onclick=()=>$("lessons-dialog").close();
+$("new-lesson").onclick=()=>editLesson();
+$("cancel-lesson").onclick=()=>{$("lesson-form").hidden=true;};
+$("lesson-search").oninput=$("lesson-filter").onchange=renderLessons;
+$("lesson-form").onsubmit=async e=>{
+  e.preventDefault();
+  const form=e.target, values=new FormData(form), input=Object.fromEntries(lessonFields.map(k=>[k,String(values.get(k)??"").trim()]));
+  input.task_id=input.task_id?Number(input.task_id):null;
+  const button=form.querySelector("[type=submit]");button.disabled=true;
+  try{
+    await api(editingLesson===null?"/api/lessons":"/api/lessons/"+editingLesson,input,editingLesson===null?"POST":"PATCH");
+    form.hidden=true;await loadLessons();notice("Lesson saved");
+  }catch(error){$("lesson-error").textContent=error.message;}finally{button.disabled=false;}
+};
 refresh();setInterval(refresh,1500);

@@ -1,0 +1,16 @@
+# Loaded when this repository is opened as a trusted Codex project.
+[mcp_servers.excude]
+command = "python3"
+args = ["scripts/excude_mcp.py"]
+cwd = "."
+tool_timeout_sec = 7200
+default_tools_approval_mode = "prompt"
+
+[mcp_servers.excude.tools.factory_status]
+approval_mode = "auto"
+
+[mcp_servers.excude.tools.task_details]
+approval_mode = "auto"
+
+[mcp_servers.excude.tools.list_lessons]
+approval_mode = "auto"

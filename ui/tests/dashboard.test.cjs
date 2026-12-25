@@ -6,20 +6,59 @@ const { JSDOM } = require("jsdom");
 const ui = path.join(__dirname, "..");
 const read = name => fs.readFileSync(path.join(ui, name), "utf8");
 
+test("lessons can be added, searched, edited and rated in preview", async () => {
+  const dom = new JSDOM(read("index.html"), { url: "http://localhost/?preview", runScripts: "outside-only" });
+  const { window } = dom;
+  window.setInterval = () => 0;
+  window.structuredClone = structuredClone;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  for (const file of ["vendor/marked.umd.js", "vendor/purify.min.js", "render.js", "app.js"]) window.eval(read(file));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  window.document.querySelector("#open-lessons").click();
+  await tick();
+  window.document.querySelector("#new-lesson").click();
+  const form = window.document.querySelector("#lesson-form");
+  for (const [key, value] of Object.entries({title:"Browser evidence",role:"qa",expected:"Pass",actual:"Crash",cause:"Unknown",next_time:"Check host",evidence:"Task report"}))
+    form.elements.namedItem(key).value = value;
+  form.dispatchEvent(new window.Event("submit", { bubbles:true, cancelable:true }));
+  await tick();
+  assert.match(window.document.querySelector("#lesson-list").textContent, /Browser evidence/);
+  window.document.querySelector(".lesson-actions button").click();
+  form.elements.namedItem("status").value = "retired";
+  form.dispatchEvent(new window.Event("submit", { bubbles:true, cancelable:true }));
+  await tick();
+  window.document.querySelector("#lesson-filter").value = "retired";
+  window.document.querySelector("#lesson-filter").dispatchEvent(new window.Event("change"));
+  [...window.document.querySelectorAll(".lesson-actions button")].find(b=>b.textContent==="Helpful").click();
+  await tick();
+  assert.match(window.document.querySelector("#lesson-list").textContent, /1 helpful/);
+  dom.window.close();
+});
+
 test("review inspector displays documents and a structured patch", async () => {
   const dom = new JSDOM(read("index.html"), { url: "http://localhost:8787/", runScripts: "outside-only" });
   const { window } = dom;
   window.setInterval = () => 0;
-  const task = { id: 2, title: "Simulation", role: "simulation", status: "review", attempts: 1,
+  const task = { id: 2, title: "Simulation", role: "simulation", status: "review", priority: 1, attempts: 1,
     dependencies: [], objective: "Implement", acceptance: "Test", worktree: "/tmp/task", summary: "**Done** [assets](/Users/example/ASSETS.md)" };
   const responses = {
     "/api/dashboard": { project: "Game", profile: "Game", mode: "codex", roles: ["simulation"],
       paused: true, max_workers: 2, reserve_percent: 10, dispatch: { limit: 1, reason: "Normal" },
-      quota: { source: "mock", windows: [] }, tasks: [task], events: [] },
-    "/api/tasks/2/documents": { runs: [{ id: "current", documents: [
+      quota: { source: "mock", windows: [] }, tasks: [task, { ...task, id: 1, title: "Earlier", status: "queued", priority: 3 }], events: [
+        { id: 8, task_id: 2, created_at: "2026-12-25T10:00:00Z", message: "Command ended", detail: "git status --short" }
+      ] },
+    "/api/tasks/2/documents": { runs: [{ id: "1798222312700658000", round: 2, documents: [
       { name: "handover.md", title: "Handover", markdown: "# Handover\n\n**Verified**" },
       { name: "research.md", title: "Research", markdown: "# Findings" },
+    ] }, { id: "1798222003756997000", round: 1, documents: [
+      { name: "handover.md", title: "Handover", markdown: "# Earlier handover" },
     ] }] },
+    "/api/tasks/2/messages": [
+      { id: 1, author: "builder", kind: "handoff", created_at: "2026-12-25T10:00:00Z", body: "## Implemented\n\n**Save indicator** updated. <script>alert(1)</script>" },
+      { id: 2, author: "reviewer", kind: "handoff", created_at: "2026-12-25T10:01:00Z", body: '{"verdict":"blocked","findings":["Browser test unavailable"]}' },
+    ],
     "/api/tasks/2/diff": { status: " M src.rs", patch: "diff --git a/src.rs b/src.rs\n@@ -1 +1 @@\n-old\n+new", truncated: false },
   };
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -31,14 +70,45 @@ test("review inspector displays documents and a structured patch", async () => {
     window.eval(read(file));
   }
   await new Promise(resolve => setImmediate(resolve));
+  const sort = window.document.querySelector("#task-sort");
+  const rowIds = () => [...window.document.querySelectorAll("#task-list tr")].map(row => row.dataset.id);
+  assert.deepEqual(rowIds(), ["1", "2"]);
+  sort.value = "status"; sort.dispatchEvent(new window.Event("change"));
+  assert.deepEqual(rowIds(), ["2", "1"]);
+  sort.value = "priority"; sort.dispatchEvent(new window.Event("change"));
+  assert.deepEqual(rowIds(), ["1", "2"]);
   assert.equal(window.document.querySelector("#document-content h1").textContent, "Handover");
   assert.equal(window.document.querySelector("#document-content strong").textContent, "Verified");
   assert.equal(window.document.querySelector("#diff-patch .added code").textContent, "+new");
+  window.document.querySelector("#show-global").click();
+  await new Promise(resolve => setImmediate(resolve));
+  window.document.querySelector("[data-event-command]").click();
+  assert.equal(window.document.querySelector("#command-content").textContent, "git status --short");
+  window.document.querySelector("#close-command").click();
+  window.document.querySelector("#messages-tab").click();
+  assert.equal(window.document.querySelector("#message-board").hidden, false);
+  assert.equal(window.document.querySelector("#events").hidden, true);
+  await new Promise(resolve => setImmediate(resolve));
+  const cards = window.document.querySelectorAll(".board-message");
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].querySelector(".message-verdict").textContent, "blocked");
+  assert.equal(cards[0].querySelector(".board-body li").textContent, "Browser test unavailable");
+  assert.equal(cards[1].querySelector(".board-body strong").textContent, "Save indicator");
+  assert.equal(cards[1].querySelector("script"), null);
+  assert.equal(window.document.querySelector("#message-composer").open, false);
+  window.document.querySelector("#activity-tab").click();
   const actions = window.document.querySelector("#review-actions");
   assert.equal(actions.hidden, false);
   assert.deepEqual([...actions.querySelectorAll("button")].map(b => b.dataset.action), ["approve", "retry", "cancel"]);
   const select = window.document.querySelector("#document-select");
-  select.value = "current:research.md";
+  const round = window.document.querySelector("#document-round");
+  assert.deepEqual([...round.options].map(o => o.textContent), ["Round 2 · Latest", "Round 1"]);
+  round.value = "1798222003756997000";
+  round.dispatchEvent(new window.Event("change"));
+  assert.equal(window.document.querySelector("#document-content h1").textContent, "Earlier handover");
+  round.value = "1798222312700658000";
+  round.dispatchEvent(new window.Event("change"));
+  select.value = "1798222312700658000:research.md";
   select.dispatchEvent(new window.Event("change"));
   assert.equal(window.document.querySelector("#document-content h1").textContent, "Findings");
   const link = window.document.querySelector("#worker-summary a");

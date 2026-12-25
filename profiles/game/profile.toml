@@ -27,6 +27,29 @@ roles = ["graphics", "integration"]
 program = "npm"
 args = ["--prefix", "apps/web", "run", "check"]
 
+# Browser acceptance runs on the host when the project provides the smoke test.
+# Gameplay tasks without this test are unaffected.
+[[gates]]
+name = "Browser smoke dependencies"
+roles = ["gameplay", "qa"]
+when_exists = "apps/web/scripts/browser-smoke.mjs"
+program = "npm"
+args = ["--prefix", "apps/web", "ci", "--no-audit", "--no-fund"]
+
+[[gates]]
+name = "Browser smoke build"
+roles = ["gameplay", "qa"]
+when_exists = "apps/web/scripts/browser-smoke.mjs"
+program = "npm"
+args = ["--prefix", "apps/web", "run", "build"]
+
+[[gates]]
+name = "Browser smoke"
+roles = ["gameplay", "qa"]
+when_exists = "apps/web/scripts/browser-smoke.mjs"
+program = "npm"
+args = ["--prefix", "apps/web", "run", "test:browser"]
+
 [route]
 planner = "sol"
 architect = "sol"

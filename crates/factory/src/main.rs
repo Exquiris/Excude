@@ -1,6 +1,7 @@
 mod artifacts;
 mod config;
 mod db;
+mod lessons;
 mod provider;
 mod quota;
 mod workspace;
@@ -64,6 +65,44 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 type ApiResult<T> = std::result::Result<T, ApiError>;
+
+async fn list_lessons(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    Ok(Json(json!({"lessons": app.db.lessons()?})))
+}
+async fn create_lesson(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(lesson): Json<lessons::LessonInput>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    Ok(Json(json!({"id": app.db.insert_lesson(&lesson)?})))
+}
+async fn update_lesson(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(lesson): Json<lessons::LessonInput>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.update_lesson(id, &lesson)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct LessonFeedback {
+    helpful: bool,
+}
+async fn lesson_feedback(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(feedback): Json<LessonFeedback>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.lesson_feedback(id, feedback.helpful)?;
+    Ok(Json(json!({"ok": true})))
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -210,7 +249,18 @@ async fn main() -> Result<()> {
         )
         .route("/api/dashboard", get(dashboard))
         .route("/api/tasks", post(add_task))
+        .route("/api/lessons", get(list_lessons).post(create_lesson))
+        .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
+        .route("/api/lessons/{id}/feedback", post(lesson_feedback))
         .route("/api/tasks/{id}/events", get(task_events))
+        .route(
+            "/api/tasks/{id}/verifications",
+            get(task_verifications).post(verify_task),
+        )
+        .route(
+            "/api/tasks/{id}/messages",
+            get(task_messages).post(post_message),
+        )
         .route("/api/tasks/{id}/diff", get(task_diff))
         .route("/api/tasks/{id}/documents", get(task_documents))
         .route("/api/tasks/{id}/file", get(task_file))
@@ -296,6 +346,131 @@ async fn add_task(
     }
     Ok(Json(json!({"id":app.db.add(task)?})))
 }
+#[derive(Deserialize)]
+struct VerifyRequest {
+    confirm: bool,
+}
+
+async fn task_fingerprint(app: &App, task: &Task) -> Result<(PathBuf, String, String)> {
+    let worktree = PathBuf::from(task.worktree.as_ref().context("no worktree recorded")?);
+    let evidence = workspace::review_diff(&app.cfg.project.repo, task).await?;
+    let base = evidence["base"]
+        .as_str()
+        .context("no review base")?
+        .to_owned();
+    let fingerprint = workspace::source_fingerprint(&worktree, &base).await?;
+    Ok((worktree, base, fingerprint))
+}
+
+async fn task_verifications(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    let task = app.db.get(id)?;
+    let fingerprint = if task.worktree.is_some() {
+        task_fingerprint(&app, &task)
+            .await
+            .ok()
+            .map(|(_, _, hash)| hash)
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({"runs": app.db.verifications(id)?, "current_fingerprint": fingerprint}),
+    ))
+}
+
+async fn verify_task(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(request): Json<VerifyRequest>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    if !request.confirm || app.cfg.provider.mode != "codex" {
+        return Err(anyhow::anyhow!(
+            "explicit confirmation and live mode are required to execute project gates"
+        )
+        .into());
+    }
+    let _integration = app
+        .integration_lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("another operator action is in progress"))?;
+    let task = app.db.get(id)?;
+    if !["blocked", "review", "failed", "interrupted"].contains(&task.status.as_str()) {
+        return Err(anyhow::anyhow!("verification requires a stopped task with a worktree").into());
+    }
+    let (worktree, base, fingerprint) = task_fingerprint(&app, &task).await?;
+    let sandbox = workspace::ReviewSandbox::create(&worktree, &base).await?;
+    app.db.event(
+        Some(id),
+        "Operator started host verification in disposable checkout",
+    )?;
+    let started = std::time::Instant::now();
+    let result = provider::run_gates(&app.cfg, &app.profile, &app.db, &task, &sandbox.path()).await;
+    let unchanged = workspace::source_fingerprint(&worktree, &base).await? == fingerprint;
+    let copy_valid = sandbox.verify().await;
+    let (status, report) = match (result, unchanged, copy_valid) {
+        (_, false, _) => (
+            "failed",
+            "Task source changed during verification; results are stale.".to_owned(),
+        ),
+        (_, _, Err(error)) => (
+            "failed",
+            format!("Verification changed source in the test checkout: {error:#}"),
+        ),
+        (Err(error), _, _) => ("failed", format!("{error:#}")),
+        (Ok(gates), _, _) if gates.is_empty() => (
+            "failed",
+            "No configured gates ran for this task.".to_owned(),
+        ),
+        (Ok(gates), _, _) => ("passed", format!("Passed host gates: {}", gates.join(", "))),
+    };
+    let report = format!("{report} ({} ms)", started.elapsed().as_millis());
+    let report: String = report.chars().take(6000).collect();
+    app.db
+        .record_verification(id, &fingerprint, status, &report)?;
+    app.db
+        .event(Some(id), &format!("Host verification {status}: {report}"))?;
+    Ok(Json(
+        json!({"status": status, "report": report, "fingerprint": fingerprint}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewMessage {
+    kind: String,
+    body: String,
+}
+async fn task_messages(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<db::Message>>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.get(id)?;
+    Ok(Json(app.db.messages(id)?))
+}
+async fn post_message(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(message): Json<NewMessage>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.get(id)?;
+    if !matches!(message.kind.as_str(), "note" | "decision" | "answer") {
+        return Err(anyhow::anyhow!("invalid message kind").into());
+    }
+    app.db
+        .add_message(id, "human", &message.kind, &message.body)?;
+    app.db.event(Some(id), "Human posted a task message")?;
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn task_events(
     State(app): State<App>,
     AxumPath(id): AxumPath<i64>,
@@ -576,11 +751,27 @@ fn dispatch_once(app: &App) -> Result<()> {
     }
     Ok(())
 }
+fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
+    let recorded = db.get(task.id)?;
+    Ok(Task {
+        worktree: recorded.worktree,
+        branch: recorded.branch,
+        ..task
+    })
+}
+
 async fn run_task(app: App, task: Task, model: String) -> Result<()> {
     let worktree = if app.cfg.provider.mode == "codex" {
         Some(workspace::prepare(&app.db, &app.state_dir, &app.cfg.project.repo, &task).await?)
     } else {
         None
+    };
+    // prepare() records workspace metadata in SQLite. The scheduled Task is
+    // an earlier snapshot, so refresh those fields before review.
+    let task = if worktree.is_some() {
+        refresh_workspace_metadata(&app.db, task)?
+    } else {
+        task
     };
     let documents = if worktree.is_some() {
         Some(artifacts::new_run(&app.state_dir, task.id)?)
@@ -684,4 +875,30 @@ fn seed_demo(app: &App) -> Result<()> {
     add("Configure build pipeline", "integration", 1, vec![])?;
     add("Validate integration scenarios", "qa", 2, vec![b, c])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_workspace_is_visible_to_review_without_changing_attempt_index() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = db
+            .add(NewTask {
+                title: "Test".into(),
+                role: "qa".into(),
+                objective: "Check".into(),
+                acceptance: "Pass".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        let scheduled = db.get(id).unwrap();
+        db.workspace(id, "/tmp/task", "factory/task-1").unwrap();
+        let refreshed = refresh_workspace_metadata(&db, scheduled).unwrap();
+        assert_eq!(refreshed.worktree.as_deref(), Some("/tmp/task"));
+        assert_eq!(refreshed.branch.as_deref(), Some("factory/task-1"));
+        assert_eq!(refreshed.attempts, 0);
+    }
 }

@@ -1,0 +1,31 @@
+# Changelog
+
+Notable changes to Excude are recorded here.
+
+## Unreleased
+
+### Added
+- Human-decision handling for research and implementation briefs before building.
+- Task handovers and review documents with numbered runs, a Markdown viewer, linked project documents and structured diff inspection.
+- Rework feedback in the dashboard and task context.
+- Lessons view with structured outcomes, evidence, review proposals, editing, retirement and feedback.
+- Bounded, task-relevant lesson context for Codex stages, with usage tracking and a read-only MCP tool.
+- Local Codex MCP bridge for task inspection and explicitly confirmed factory controls.
+- On-demand host verification in a disposable checkout, with persistent results and source fingerprints.
+- Activity entries can open a command details dialog when command metadata is available.
+- Persistent task message boards for human notes, decisions and answers.
+- Worker handoffs and planner questions in task threads, with recent messages included in subsequent Codex stages.
+
+### Changed
+- Added spacing and bounded scrolling to dashboard panels, sortable task queues, and compact expandable activity and message views.
+- Browser smoke gates can run on the host for gameplay and QA tasks, with results supplied to independent review.
+- Activity details redact sensitive command arguments while exposing available command context.
+- Review prompts prioritize current host gate results over stale checkpoint failures and request rework for actionable coverage gaps.
+- Independent review uses refreshed worktree metadata after preparation.
+- Reviewers receive current-attempt host gate results, including browser smoke results when configured.
+- Message cards show formatted Markdown and review findings, with compact previews and a collapsible composer.
+- Task queue has a scrollable height limit and can be sorted by ID, priority or status.
+- The message board lives in the Activity panel’s Messages tab, with expandable messages.
+- Independent reviewers can run tests in a disposable checkout. Source changes in that checkout invalidate the review.
+- Document history now separates numbered runs and marks the latest available round.
+- Activity entries identify tools when metadata is available and summarize recognized commands without logging their arguments.

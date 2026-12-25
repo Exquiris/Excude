@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db(pub(crate) Arc<Mutex<Connection>>);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
@@ -36,12 +36,33 @@ pub struct NewTask {
     #[serde(default)]
     pub dependencies: Vec<i64>,
 }
+#[derive(Clone, Debug, Serialize)]
+pub struct Message {
+    pub id: i64,
+    pub task_id: i64,
+    pub created_at: String,
+    pub author: String,
+    pub kind: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Verification {
+    pub id: i64,
+    pub task_id: i64,
+    pub created_at: String,
+    pub fingerprint: String,
+    pub status: String,
+    pub report: String,
+}
+
 #[derive(Serialize)]
 pub struct Event {
     pub id: i64,
     pub task_id: Option<i64>,
     pub created_at: String,
     pub message: String,
+    pub detail: Option<String>,
 }
 
 impl Db {
@@ -54,6 +75,26 @@ impl Db {
             model TEXT, thread_id TEXT, worktree TEXT, branch TEXT, summary TEXT);
           CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES tasks(id),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), message TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS verifications (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            fingerprint TEXT NOT NULL, status TEXT NOT NULL, report TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS event_details (event_id INTEGER PRIMARY KEY REFERENCES events(id), detail TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            author TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id,id);
+          CREATE TABLE IF NOT EXISTS lessons (id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES tasks(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            role TEXT NOT NULL, title TEXT NOT NULL, expected TEXT NOT NULL, actual TEXT NOT NULL,
+            cause TEXT NOT NULL, next_time TEXT NOT NULL, evidence TEXT NOT NULL,
+            confidence TEXT NOT NULL, status TEXT NOT NULL, dedup_key TEXT NOT NULL UNIQUE);
+          CREATE TABLE IF NOT EXISTS lesson_uses (lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+            task_id INTEGER NOT NULL REFERENCES tasks(id), attempt INTEGER NOT NULL, stage TEXT NOT NULL,
+            PRIMARY KEY(lesson_id,task_id,attempt,stage));
+          CREATE TABLE IF NOT EXISTS lesson_feedback (lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+            task_id INTEGER REFERENCES tasks(id), helpful INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
           CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           INSERT OR IGNORE INTO settings VALUES ('paused','false');")?;
         let db = Self(Arc::new(Mutex::new(conn)));
@@ -63,6 +104,65 @@ impl Db {
             db.event(None, "Previous running tasks require manual recovery.")?;
         }
         Ok(db)
+    }
+    pub fn record_verification(
+        &self,
+        task: i64,
+        fingerprint: &str,
+        status: &str,
+        report: &str,
+    ) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO verifications(task_id,fingerprint,status,report) VALUES (?1,?2,?3,?4)",
+            params![task, fingerprint, status, report],
+        )?;
+        Ok(())
+    }
+    pub fn verifications(&self, task: i64) -> Result<Vec<Verification>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,task_id,created_at,fingerprint,status,report FROM verifications WHERE task_id=?1 ORDER BY id DESC LIMIT 10")?;
+        let rows = stmt
+            .query_map([task], |r| {
+                Ok(Verification {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    created_at: r.get(2)?,
+                    fingerprint: r.get(3)?,
+                    status: r.get(4)?,
+                    report: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+    pub fn add_message(&self, task: i64, author: &str, kind: &str, body: &str) -> Result<()> {
+        let body = body.trim();
+        if body.is_empty() || body.chars().count() > 4000 {
+            bail!("message must contain 1 to 4000 characters");
+        }
+        self.0.lock().unwrap().execute(
+            "INSERT INTO messages(task_id,author,kind,body) VALUES (?1,?2,?3,?4)",
+            params![task, author, kind, body],
+        )?;
+        Ok(())
+    }
+    pub fn messages(&self, task: i64) -> Result<Vec<Message>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,task_id,created_at,author,kind,body FROM messages WHERE task_id=?1 ORDER BY id DESC LIMIT 100")?;
+        let mut messages = stmt
+            .query_map([task], |r| {
+                Ok(Message {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    created_at: r.get(2)?,
+                    author: r.get(3)?,
+                    kind: r.get(4)?,
+                    body: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        messages.reverse();
+        Ok(messages)
     }
     pub fn list(&self) -> Result<Vec<Task>> {
         let conn = self.0.lock().unwrap();
@@ -247,9 +347,23 @@ impl Db {
         )?;
         Ok(())
     }
+    pub fn event_with_detail(&self, task: i64, message: &str, detail: &str) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO events(task_id,message) VALUES (?1,?2)",
+            params![task, message],
+        )?;
+        tx.execute(
+            "INSERT INTO event_details(event_id,detail) VALUES (?1,?2)",
+            params![tx.last_insert_rowid(), detail],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn events(&self, task: Option<i64>) -> Result<Vec<Event>> {
         let conn = self.0.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id,task_id,created_at,message FROM events WHERE (?1 IS NULL OR task_id=?1) ORDER BY id DESC LIMIT 100")?;
+        let mut stmt = conn.prepare("SELECT e.id,e.task_id,e.created_at,e.message,d.detail FROM events e LEFT JOIN event_details d ON d.event_id=e.id WHERE (?1 IS NULL OR e.task_id=?1) ORDER BY e.id DESC LIMIT 100")?;
         let entries = stmt
             .query_map([task], |r| {
                 Ok(Event {
@@ -257,6 +371,7 @@ impl Db {
                     task_id: r.get(1)?,
                     created_at: r.get(2)?,
                     message: r.get(3)?,
+                    detail: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -267,6 +382,25 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_details_are_returned_with_their_event() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = db
+            .add(NewTask {
+                title: "Test".into(),
+                role: "qa".into(),
+                objective: "Check".into(),
+                acceptance: "Pass".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        db.event_with_detail(id, "Command ended", "git status")
+            .unwrap();
+        let events = db.events(Some(id)).unwrap();
+        assert_eq!(events[0].detail.as_deref(), Some("git status"));
+        assert!(events[1].detail.is_none());
+    }
     #[test]
     fn manual_claim_does_not_resume_the_queue() {
         let db = Db::open(Path::new(":memory:")).unwrap();

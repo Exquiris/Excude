@@ -78,13 +78,16 @@ pub struct Document {
 }
 #[derive(Serialize)]
 pub struct Run {
+    pub round: usize,
     pub id: String,
     pub documents: Vec<Document>,
 }
 
 pub fn documents(state: &Path, id: i64) -> Result<Vec<Run>> {
     let mut result = Vec::new();
-    for dir in runs(state, id)?.into_iter().take(10) {
+    let paths = runs(state, id)?;
+    let total = paths.len();
+    for (index, dir) in paths.into_iter().take(10).enumerate() {
         let mut documents = Vec::new();
         for (name, title) in DOCUMENTS {
             if let Ok(markdown) = std::fs::read_to_string(dir.join(name)) {
@@ -97,6 +100,7 @@ pub fn documents(state: &Path, id: i64) -> Result<Vec<Run>> {
         }
         if !documents.is_empty() {
             result.push(Run {
+                round: total - index,
                 id: dir
                     .file_name()
                     .unwrap_or_default()
@@ -145,6 +149,11 @@ mod tests {
         write(&run, "brief.md", "# Brief").unwrap();
         assert_eq!(previous_brief(&root, 1).unwrap().unwrap().1, "# Brief");
         assert_eq!(documents(&root, 1).unwrap()[0].documents.len(), 2);
+        let second = new_run(&root, 1).unwrap();
+        write(&second, "handover.md", "# Handover").unwrap();
+        let rounds = documents(&root, 1).unwrap();
+        assert_eq!(rounds[0].round, 2);
+        assert_eq!(rounds[1].round, 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

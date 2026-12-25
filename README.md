@@ -18,7 +18,7 @@ Requirements:
 - A recent stable Rust toolchain (Cargo, rustc): https://rustup.rs/
 - macOS command line tools (`xcode-select --install` if needed), Git
 - Codex CLI only for live mode: https://developers.openai.com/codex/cli/
-- Python 3 only for plan import; no Node dependency for the dashboard itself
+- Python 3 for plan import and the optional Codex bridge; no Node dependency for the dashboard itself
 
 From the repository root:
 
@@ -82,6 +82,36 @@ The example plan is intentionally small; it is not a complete project specificat
 
 Select a queued task and choose **Dispatch this task** to start that task alone. The action works while dispatch is paused and preserves the pause setting. Dependencies must be completed, and quota, priority, model-routing and worker-capacity limits still apply. If the task needs rework after a failed attempt, request rework before dispatching it again.
 
+## Control Excude from Codex
+
+The repository includes a local stdio MCP bridge in `scripts/excude_mcp.py` and a project configuration in `.codex/config.toml`. Open this repository as a trusted Codex project and start a new session. The bridge connects to the dashboard at `127.0.0.1:8787`. It does not start the factory itself. Use `codex mcp list` to check whether the server is registered.
+
+The bridge can read factory status and task evidence, post task messages, pause or resume dispatch, dispatch an eligible task, request rework, and run configured host verification. Changes require an explicit operator instruction and confirmation in the tool call. Resuming dispatch can start queued workers and consume allowance. The bridge deliberately has no merge or approval tool. Use the dashboard to approve and integrate reviewed work.
+
+If using another trusted Codex project, register the bridge with `codex mcp add excude -- python3 /absolute/path/to/software-factory/scripts/excude_mcp.py`. Replace the path with your checkout. This adds a Codex configuration entry for that CLI installation. For a different local port, append `--port PORT` to the Python arguments and keep the dashboard on loopback.
+
+This is a local Codex integration. Connecting the hosted ChatGPT app directly would require a separately secured remote integration. Do not expose the unauthenticated dashboard to the internet.
+
+## Verify a stopped task on the host
+
+The task inspector offers **Run host verification** for stopped tasks with a worktree. After confirmation, Excude runs the trusted profile's applicable gates in a disposable checkout using host privileges. Browser gates can install dependencies and launch the project's browser tests. Results record the gates that passed or the failure, elapsed time and a source fingerprint. Editing the task makes prior evidence stale. Verification does not approve, merge or dispatch the task.
+
+Install the project's browser dependencies and browser runtime as required by its gate configuration. Host execution can still fail due to missing dependencies, OS permissions or browser crashes. Inspect the recorded failure and the project gate before retrying. The runner does not currently retain screenshots or Playwright traces from its disposable checkout.
+
+## Task message board
+
+Select a task to read its message board and post a note, decision or answer. Successful worker stages publish handoffs automatically. A planner that requests a human decision posts a question and leaves the task blocked. Answer it on the board, then use the existing retry control after inspecting the task.
+
+Messages are stored per task in SQLite. Each new Codex stage receives up to 12 recent messages within a 12,000-character context budget. Messages posted during a running turn reach the next stage or retry. The board does not interrupt turns or initiate retries automatically. Agent handoffs are summaries from the stage output, and may be truncated to 4,000 characters. Avoid posting credentials or sensitive data.
+
+## Lessons
+
+Open **Lessons** beside **New task** to search findings, inspect their evidence, edit them, or retire them. Each entry records the expected and actual outcomes, the suspected or confirmed cause, and advice for next time. Operators can add lessons and record helpful or unhelpful feedback.
+
+An independent reviewer may propose a structured lesson with its verdict. Proposals are available to later stages of the same task. Activate a proposal to share it across tasks in this factory database. Retired lessons are excluded. The factory records which stages received each lesson and uses role, task text, recency and feedback to rank candidates. At most four lessons and 4,000 characters are added to a stage prompt. The context is advisory and current task requirements take precedence.
+
+Feedback records an operator judgment. Usage alone does not establish that a lesson caused a successful outcome. Reviewers may omit proposals when evidence is insufficient. Lessons do not change code, project guidance, permissions or dispatch settings.
+
 ## Approval and integration (live)
 
 Each task has an isolated worktree under `.factory/codex/worktrees/task-ID`, on `factory/task-ID`. Inspect the documents, changed files and patch in the dashboard. **Approve and merge** asks for confirmation, then commits the task changes, merges the branch into the checked-out project `main`, runs the configured gates on that checkout, and removes the task worktree after verification. The branch remains available in Git. Only explicit operator approval triggers this flow.
@@ -89,6 +119,18 @@ Each task has an isolated worktree under `.factory/codex/worktrees/task-ID`, on 
 The project checkout must be on `main` with no tracked changes. Excude checks worktree ownership and preflights merge conflicts. If a merge or verification fails, it retains the worktree and reports the error. A failed post-merge check can leave the merge on `main`; inspect the activity and fix the failure before retrying. Excude never pushes or publishes. Dispatch can remain paused during approval.
 
 For manual recovery, inspect the task branch, worktree and project status before taking further action. A repeated approval can continue after a successful merge or cleanup.
+
+## Host gate evidence
+
+Configured gates run on the host before independent review. The reviewer receives the names of gates that actually passed for the current attempt. A gate can specify `when_exists` to run only when a project-relative file exists. Skipped gates do not count as evidence.
+
+The game profile runs browser smoke dependency installation, build and smoke checks for gameplay tasks when the smoke script exists. These commands execute project code with the host user's privileges. Review the profile and project before enabling live execution. Browser availability and network access remain host prerequisites.
+
+## Independent review tests
+
+The reviewer runs in a disposable Git checkout with workspace-write permissions. It can run tests and write temporary output in `.excude-review-tmp`. Excude copies tracked and untracked task files and available ignored `node_modules` directories into the checkout. Dependency copies are limited to 1 GiB.
+
+The reviewer is instructed to leave source files unchanged. Excude checks the copied source against the task worktree afterward and rejects reviews with source changes or new non-ignored files. The original worktree remains the source of truth. The disposable checkout is removed after review. Tests may still need locally available dependencies and tools, and sandbox network restrictions can prevent installation.
 
 ## Quality gates / profiles
 
@@ -123,4 +165,4 @@ Live execution requires a compatible Codex CLI, account access and locally confi
 
 ## Contributing and security
 
-See [Contributing](CONTRIBUTING.md) for development checks, [Security](SECURITY.md) for reporting and deployment precautions, and [LICENSE](LICENSE) for the MIT license.
+See the [Changelog](CHANGELOG.md) for recent changes, [Contributing](CONTRIBUTING.md) for development checks, [Security](SECURITY.md) for reporting and deployment precautions, and [LICENSE](LICENSE) for the MIT license.

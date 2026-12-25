@@ -85,6 +85,9 @@ pub struct Gate {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Run only when this project-relative file exists.
+    #[serde(default)]
+    pub when_exists: Option<PathBuf>,
 }
 
 pub fn load(root: &Path, path: &Path) -> Result<(Config, Profile, String)> {

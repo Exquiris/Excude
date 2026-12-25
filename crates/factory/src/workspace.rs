@@ -82,6 +82,346 @@ pub async fn verify_integrated(repo: &Path, task: &Task) -> Result<()> {
     Ok(())
 }
 
+/// Fingerprint the task's tracked and untracked source files for verification evidence.
+/// Ignored build output is excluded, as in the review checkout.
+pub async fn source_fingerprint(source: &Path, base: &str) -> Result<String> {
+    let mut files = review_files(source).await?;
+    files.sort();
+    let source = source.canonicalize()?;
+    let base = base.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .current_dir(&source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().context("missing hash input")?;
+        writeln!(input, "base:{base}")?;
+        for file in files {
+            let path = source.join(&file);
+            anyhow::ensure!(
+                path.parent()
+                    .context("missing source parent")?
+                    .canonicalize()?
+                    .starts_with(&source),
+                "source path escapes worktree"
+            );
+            let meta = std::fs::symlink_metadata(&path)?;
+            let name = file.to_str().context("non-UTF8 source path")?;
+            write!(input, "{}:{name}:", name.len())?;
+            if meta.file_type().is_symlink() {
+                let link = std::fs::read_link(path)?;
+                let link = link.to_str().context("non-UTF8 link")?;
+                write!(input, "link:{}:{link}", link.len())?;
+            } else {
+                anyhow::ensure!(meta.is_file(), "unsupported source file");
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111
+                };
+                #[cfg(not(unix))]
+                let executable = 0;
+                write!(input, "file:{executable}:{}:", meta.len())?;
+                std::io::copy(&mut std::fs::File::open(path)?, &mut input)?;
+            }
+        }
+        drop(input);
+        let output = child.wait_with_output()?;
+        anyhow::ensure!(output.status.success(), "git hash-object failed");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    })
+    .await?
+}
+
+/// An independent checkout for reviewer tests. The original worktree and Git
+/// metadata are never passed to the write-enabled reviewer.
+pub struct ReviewSandbox {
+    root: PathBuf,
+    source: PathBuf,
+    files: Vec<PathBuf>,
+}
+impl ReviewSandbox {
+    pub fn path(&self) -> PathBuf {
+        self.root.join("checkout")
+    }
+    pub async fn create(source: &Path, base: &str) -> Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("excude-review-{}-{stamp}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&root)
+            .context("creating isolated review directory")?;
+        let mut sandbox = Self {
+            root,
+            source: source.canonicalize()?,
+            files: Vec::new(),
+        };
+        let checkout = sandbox.path();
+        let output = Command::new("git")
+            .args(["clone", "--no-local", "--no-checkout", "--"])
+            .arg(&sandbox.source)
+            .arg(&checkout)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !output.status.success() {
+            bail!(
+                "creating review clone: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        git(&checkout, &["remote", "remove", "origin"]).await?;
+        git(&checkout, &["reset", "--mixed", base]).await?;
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(checkout.join(".git/info/exclude"))?
+            .write_all(b"\n/.excude-review-tmp/\n")?;
+        std::fs::create_dir(checkout.join(".excude-review-tmp"))?;
+        sandbox.files = review_files(&sandbox.source).await?;
+        let dependencies = review_dependencies(&sandbox.source).await?;
+        let source = sandbox.source.clone();
+        let files = sandbox.files.clone();
+        tokio::task::spawn_blocking(move || {
+            copy_review_files(&source, &checkout, &files)?;
+            let mut total = 0;
+            for dir in dependencies {
+                copy_dependency_tree(&source, &checkout, &dir, &mut total)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(sandbox)
+    }
+    pub async fn verify(&self) -> Result<()> {
+        let checkout = self.path();
+        let source = self.source.clone();
+        let files = self.files.clone();
+        let copy_path = checkout.clone();
+        // Check the copied files directly, independently of the clone's index.
+        tokio::task::spawn_blocking(move || {
+            for file in &files {
+                let original = source.join(file);
+                let copy = copy_path.join(file);
+                anyhow::ensure!(
+                    copy.parent()
+                        .context("missing review parent")?
+                        .canonicalize()?
+                        .starts_with(copy_path.canonicalize()?),
+                    "review path escapes checkout"
+                );
+                let a = std::fs::symlink_metadata(&original)?;
+                let b = std::fs::symlink_metadata(&copy)
+                    .with_context(|| format!("reviewer removed {}", file.display()))?;
+                if a.file_type().is_symlink() && b.file_type().is_symlink() {
+                    anyhow::ensure!(
+                        std::fs::read_link(&original)? == std::fs::read_link(&copy)?,
+                        "reviewer changed {}",
+                        file.display()
+                    );
+                } else {
+                    anyhow::ensure!(
+                        a.is_file()
+                            && b.is_file()
+                            && std::fs::read(&original)? == std::fs::read(&copy)?,
+                        "reviewer changed source file {}",
+                        file.display()
+                    );
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        for file in review_files(&checkout).await? {
+            anyhow::ensure!(
+                self.files.contains(&file),
+                "reviewer added non-ignored file {}",
+                file.display()
+            );
+        }
+        Ok(())
+    }
+}
+impl Drop for ReviewSandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn review_files(source: &Path) -> Result<Vec<PathBuf>> {
+    let output = Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(source)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "listing review files failed");
+    let names = String::from_utf8(output.stdout).context("non-UTF8 review file name")?;
+    let mut files = Vec::new();
+    for name in names.split('\0').filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(name);
+        anyhow::ensure!(
+            path.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "invalid review path"
+        );
+        if source.join(&path).symlink_metadata().is_ok() && !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+async fn review_dependencies(source: &Path) -> Result<Vec<PathBuf>> {
+    let output = Command::new("git")
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])
+        .current_dir(source)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "listing ignored dependencies failed"
+    );
+    let names = String::from_utf8(output.stdout).context("non-UTF8 dependency path")?;
+    Ok(names
+        .split('\0')
+        .filter_map(|name| {
+            let path = PathBuf::from(name);
+            if path.file_name().is_some_and(|name| name == "node_modules")
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+// Copy dependencies instead of linking them back to the original worktree.
+fn copy_dependency_tree(
+    source: &Path,
+    checkout: &Path,
+    relative: &Path,
+    total: &mut u64,
+) -> Result<()> {
+    let from = source.join(relative);
+    let to = checkout.join(relative);
+    anyhow::ensure!(
+        from.parent()
+            .context("missing dependency parent")?
+            .canonicalize()?
+            .starts_with(source),
+        "dependency path escapes source"
+    );
+    let meta = std::fs::symlink_metadata(&from)?;
+    if meta.file_type().is_symlink() {
+        let link = std::fs::read_link(&from)?;
+        anyhow::ensure!(
+            !link.is_absolute() && from.canonicalize()?.starts_with(source),
+            "external dependency link"
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(link, to)?;
+        #[cfg(not(unix))]
+        anyhow::bail!("dependency symlinks unsupported on this platform");
+    } else if meta.is_dir() {
+        std::fs::create_dir_all(&to)?;
+        anyhow::ensure!(
+            to.canonicalize()?.starts_with(checkout.canonicalize()?),
+            "dependency path escapes checkout"
+        );
+        for entry in std::fs::read_dir(from)? {
+            copy_dependency_tree(source, checkout, &relative.join(entry?.file_name()), total)?;
+        }
+    } else {
+        anyhow::ensure!(meta.is_file(), "unsupported dependency file");
+        *total += meta.len();
+        anyhow::ensure!(
+            *total <= 1024 * 1024 * 1024,
+            "review dependencies exceed 1 GiB"
+        );
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+fn copy_review_files(source: &Path, checkout: &Path, files: &[PathBuf]) -> Result<()> {
+    let mut total = 0u64;
+    for file in files {
+        let from = source.join(file);
+        let to = checkout.join(file);
+        let metadata = std::fs::symlink_metadata(&from)?;
+        anyhow::ensure!(
+            from.parent()
+                .context("missing source parent")?
+                .canonicalize()?
+                .starts_with(source),
+            "source path escapes checkout"
+        );
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+            anyhow::ensure!(
+                parent.canonicalize()?.starts_with(checkout.canonicalize()?),
+                "review path escapes checkout"
+            );
+        }
+        if metadata.file_type().is_symlink() {
+            let link = std::fs::read_link(&from)?;
+            anyhow::ensure!(
+                !link.is_absolute() && from.canonicalize()?.starts_with(source),
+                "external review symlink: {}",
+                file.display()
+            );
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link, &to)?;
+            #[cfg(not(unix))]
+            anyhow::bail!("symlinks in review snapshots are unsupported on this platform");
+        } else {
+            anyhow::ensure!(
+                metadata.is_file(),
+                "unsupported review file: {}",
+                file.display()
+            );
+            total += metadata.len();
+            anyhow::ensure!(
+                metadata.len() <= 64 * 1024 * 1024 && total <= 512 * 1024 * 1024,
+                "review snapshot exceeds size limit"
+            );
+            std::fs::copy(from, to)?;
+        }
+    }
+    Ok(())
+}
+
 /// Read-only review evidence, including files not yet staged by the worker.
 pub async fn review_diff(repo: &Path, task: &Task) -> Result<serde_json::Value> {
     let path = Path::new(task.worktree.as_ref().context("no worktree recorded")?);
@@ -404,6 +744,64 @@ mod tests {
         (root, state, task, db)
     }
 
+    #[tokio::test]
+    async fn fingerprint_tracks_source_changes_and_ignores_build_output() {
+        let (root, _, task, _) = integration_fixture("fingerprint").await;
+        let source = Path::new(task.worktree.as_ref().unwrap());
+        let base = git(source, &["rev-parse", "HEAD"]).await.unwrap();
+        let original = source_fingerprint(source, &base).await.unwrap();
+        std::fs::write(source.join("file.txt"), "changed\n").unwrap();
+        let changed = source_fingerprint(source, &base).await.unwrap();
+        assert_ne!(original, changed);
+        std::fs::write(source.join("new.txt"), "new\n").unwrap();
+        let untracked = source_fingerprint(source, &base).await.unwrap();
+        assert_ne!(changed, untracked);
+        std::fs::write(source.join(".gitignore"), "build/\n").unwrap();
+        let ignored = source_fingerprint(source, &base).await.unwrap();
+        std::fs::create_dir(source.join("build")).unwrap();
+        std::fs::write(source.join("build/output"), "generated").unwrap();
+        assert_eq!(ignored, source_fingerprint(source, &base).await.unwrap());
+        std::fs::remove_file(source.join("file.txt")).unwrap();
+        assert_ne!(ignored, source_fingerprint(source, &base).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_checkout_allows_test_output_but_rejects_source_changes() {
+        let (root, _, task, _) = integration_fixture("review-sandbox").await;
+        let source = Path::new(task.worktree.as_ref().unwrap());
+        std::fs::write(source.join("file.txt"), "task change\n").unwrap();
+        std::fs::write(source.join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(source.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::create_dir_all(source.join("node_modules/example")).unwrap();
+        std::fs::write(source.join("node_modules/example/index.js"), "dependency").unwrap();
+        let base = git(source, &["rev-parse", "HEAD"]).await.unwrap();
+        let sandbox = ReviewSandbox::create(source, &base).await.unwrap();
+        let checkout = sandbox.path();
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("file.txt")).unwrap(),
+            "task change\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("node_modules/example/index.js")).unwrap(),
+            "dependency"
+        );
+        std::fs::write(checkout.join(".excude-review-tmp/result"), "test output").unwrap();
+        sandbox.verify().await.unwrap();
+        std::fs::write(checkout.join("file.txt"), "review edit\n").unwrap();
+        assert!(sandbox.verify().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(source.join("file.txt")).unwrap(),
+            "task change\n"
+        );
+        drop(sandbox);
+        assert!(!checkout.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[tokio::test]
     async fn document_viewer_resolves_relative_paths_and_rejects_escapes() {
         let (root, _, task, _) = integration_fixture("documents").await;
