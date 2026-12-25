@@ -1,0 +1,35 @@
+name = "Game development"
+contract = "profiles/game/contract.md"
+review_rounds = 2
+preparation_roles = ["planner", "architect", "simulation", "graphics", "performance", "integration"]
+roles = ["planner", "architect", "gameplay", "simulation", "graphics", "asset", "world", "audio", "qa", "performance", "integration"]
+# Gate programs and arguments are fixed by the operator. Failed checks return
+# their output to the next bounded worker attempt.
+[[gates]]
+name = "Rust formatting"
+program = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+
+[[gates]]
+name = "Rust tests"
+program = "cargo"
+args = ["test", "--workspace", "--locked"]
+
+[[gates]]
+name = "Browser dependencies"
+roles = ["graphics", "integration"]
+program = "npm"
+args = ["--prefix", "apps/web", "ci", "--no-audit", "--no-fund"]
+
+[[gates]]
+name = "Browser diagnostics"
+roles = ["graphics", "integration"]
+program = "npm"
+args = ["--prefix", "apps/web", "run", "check"]
+
+[route]
+planner = "sol"
+architect = "sol"
+performance = "sol"
+integration = "sol"
+# Other roles start on Luna; escalation is Luna x2 -> Sol x2 -> Astra x1.

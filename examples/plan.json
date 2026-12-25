@@ -1,0 +1,41 @@
+{
+  "objective": "Example application plan; adapt it to your project",
+  "tasks": [
+    {
+      "key": "architecture",
+      "title": "Define application contracts",
+      "role": "architect",
+      "priority": 3,
+      "objective": "Propose module boundaries, state ownership and error handling. Write an ADR.",
+      "acceptance": "The ADR describes boundaries, test strategy and open questions for review.",
+      "depends_on": []
+    },
+    {
+      "key": "validation",
+      "title": "Implement data validation",
+      "role": "native",
+      "priority": 2,
+      "objective": "Implement input validation after architectural acceptance.",
+      "acceptance": "Tests cover valid, invalid and boundary inputs.",
+      "depends_on": ["architecture"]
+    },
+    {
+      "key": "persistence",
+      "title": "Implement state persistence",
+      "role": "native",
+      "priority": 2,
+      "objective": "Implement storage and loading using the accepted contracts.",
+      "acceptance": "Round-trip and failure cases have automated tests.",
+      "depends_on": ["architecture"]
+    },
+    {
+      "key": "integration",
+      "title": "Verify integration scenarios",
+      "role": "qa",
+      "priority": 1,
+      "objective": "Review validation and persistence together.",
+      "acceptance": "Report results for normal, boundary and failure scenarios.",
+      "depends_on": ["validation", "persistence"]
+    }
+  ]
+}

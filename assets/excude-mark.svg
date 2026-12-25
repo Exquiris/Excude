@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Excude mark</title>
+  <defs>
+    <linearGradient id="face" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ffe0a0"/>
+      <stop offset=".48" stop-color="#ffab52"/>
+      <stop offset="1" stop-color="#f46b35"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#263747"/>
+      <stop offset="1" stop-color="#101923"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="27" fill="url(#bg)" stroke="#405365" stroke-width="2"/>
+  <path d="M38 32 94 22 104 31 48 41 48 54 83 48 93 57 48 65 48 82 94 74 104 83 48 95 38 86Z" fill="#a43f29"/>
+  <path d="M38 32 94 22 94 35 51 43 51 54 83 48 83 61 51 67 51 81 94 73 94 86 38 97Z" fill="url(#face)"/>
+  <path d="M38 32 94 22 94 25 41 35 41 94 38 97Z" fill="#ffe5af" opacity=".75"/>
+  <path d="m100 94 4 4-4 4-4-4Z" fill="#66d8ce"/>
+</svg>

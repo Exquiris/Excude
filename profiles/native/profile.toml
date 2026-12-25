@@ -1,0 +1,8 @@
+name = "Native application"
+contract = "profiles/native/contract.md"
+roles = ["planner", "architect", "native", "qa", "performance", "integration"]
+gates = []
+[route]
+planner = "sol"
+architect = "sol"
+integration = "sol"

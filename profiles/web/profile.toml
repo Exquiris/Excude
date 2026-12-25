@@ -1,0 +1,8 @@
+name = "Web application"
+contract = "profiles/web/contract.md"
+roles = ["planner", "architect", "frontend", "backend", "qa", "performance", "integration"]
+gates = []
+[route]
+planner = "sol"
+architect = "sol"
+integration = "sol"
