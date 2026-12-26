@@ -5,6 +5,7 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- **Continue review loop** resumes eligible blocked reviews with their existing findings and attempt count.
 - Human-decision blockers now offer a decision form that records the operator's choice and queues continuation.
 - Live Workflow activity feed with selected-task and all-task views, command details and recent activity on running nodes.
 - Codex command and tool start events where the provider reports them.
@@ -23,6 +24,7 @@ Notable changes to Excude are recorded here.
 - Worker handoffs and planner questions in task threads, with recent messages included in subsequent Codex stages.
 
 ### Changed
+- Game reviews can run up to three attempts. Blocked review findings can continue within the remaining budget without resetting attempts.
 - Human-decision blockers require a recorded decision before rework can be queued. Subsequent planning receives that decision.
 - Added spacing and bounded scrolling to dashboard panels, sortable task queues, and compact expandable activity and message views.
 - Browser smoke gates can run on the host for gameplay and QA tasks, with results supplied to independent review.

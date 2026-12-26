@@ -141,7 +141,8 @@ function renderDetail(){
     if(t.worktree){void loadDiff(t.id);void loadVerifications(t.id);}
   }
   $("detail-caption").textContent="Task #"+t.id+" · "+t.role;
-  const buttons=needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
+  const canContinue=(data.continuable_reviews||[]).includes(t.id);
+  const buttons=needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
   $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(t.status)+'</div><div class="detail-grid">'+
     [["Role",t.role],["Model",t.model||"Not assigned"],["Attempts",t.attempts],["Dependencies",t.dependencies.join(", ")||"None"],["Branch",t.branch||"—"],["Thread",t.thread_id||"—"],["Worktree",t.worktree||"—"]].map(([k,v])=>'<div><div class="dt">'+esc(k)+'</div><div class="dd">'+esc(v)+'</div></div>').join("")+
     '</div><div class="dt">Objective</div><p class="detail-text">'+esc(t.objective)+'</p><div class="dt">Acceptance criteria</div><p class="detail-text">'+esc(t.acceptance)+'</p>'+(t.summary?'<div class="dt">Latest result</div><div id="worker-summary" class="markdown-body"></div>':"")+
@@ -176,7 +177,7 @@ $("review-actions").onclick=e=>{
   const button=e.target.closest("[data-action]");
   if(!button)return;
   const action=button.dataset.action;
-  if(!["approve","retry","cancel","dispatch","decision"].includes(action))return;
+  if(!["approve","retry","cancel","dispatch","decision","continue_review"].includes(action))return;
   $("task-details").querySelector('[data-action="'+action+'"]')?.click();
 };
 // Local Markdown links stay inside the task worktree and open in the viewer.
@@ -430,6 +431,7 @@ $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));
 $("task-list").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();selectRow(e.target.closest("tr[data-id]"));}};
 $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if(!b||selected===null)return;const action=b.dataset.action;
   if(action==="decision"){$("decision-input").focus();return;}
+  if(data.mode==="codex"&&action==="continue_review"&&!confirm("Queue another review round using the remaining model tier? It may start immediately and consume Codex allowance."))return;
   if(data.mode==="codex"&&action==="dispatch"&&!confirm("Dispatch only this task now? It will use Codex allowance. The queue's pause setting stays unchanged."))return;
   if(data.mode==="codex"&&action==="retry"&&!confirm("Confirm no old worker is still running and inspect the existing worktree before retrying."))return;
   if(data.mode==="codex"&&action==="approve"&&!confirm("Approve this task? Excude will commit its changes, merge into main, run integration checks and remove the task worktree after verification. The branch will be kept."))return;

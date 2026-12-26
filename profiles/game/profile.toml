@@ -1,6 +1,6 @@
 name = "Game development"
 contract = "profiles/game/contract.md"
-review_rounds = 2
+review_rounds = 3
 preparation_roles = ["planner", "architect", "simulation", "graphics", "performance", "integration"]
 roles = ["planner", "architect", "gameplay", "simulation", "graphics", "asset", "world", "audio", "qa", "performance", "integration"]
 # Gate programs and arguments are fixed by the operator. Failed checks return

@@ -353,6 +353,19 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    pub fn continue_review(&self, id: i64) -> Result<()> {
+        let changed = self.0.lock().unwrap().execute(
+            "UPDATE tasks SET status='queued' WHERE id=?1 AND status='blocked' AND summary LIKE 'Independent review needs human attention (changes)%'",
+            [id],
+        )?;
+        if changed != 1 {
+            bail!("task is not blocked on review changes");
+        }
+        self.event(
+            Some(id),
+            "Review continuation queued with previous findings",
+        )
+    }
     pub fn needs_decision(summary: &str) -> bool {
         summary.contains("NEEDS_HUMAN") || summary.contains("needs a human decision")
     }

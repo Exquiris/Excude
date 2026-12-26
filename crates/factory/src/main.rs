@@ -45,6 +45,7 @@ struct Dashboard {
     quota: Quota,
     dispatch: Decision,
     tasks: Vec<Task>,
+    continuable_reviews: Vec<i64>,
     events: Vec<db::Event>,
     max_workers: usize,
     reserve_percent: u8,
@@ -315,6 +316,12 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
     local_mutation(&headers, app.cfg.server.port)?;
     let quota = app.quota.lock().unwrap().clone();
     let dispatch = quota::decision(&quota, &app.cfg.budget, quota::now());
+    let tasks = app.db.list()?;
+    let continuable_reviews = tasks
+        .iter()
+        .filter(|t| can_continue_review(&app.profile, t))
+        .map(|t| t.id)
+        .collect();
     Ok(Json(Dashboard {
         project: app.cfg.project.name.clone(),
         profile: app.profile.name.clone(),
@@ -323,11 +330,22 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
         paused: app.db.paused()?,
         quota,
         dispatch,
-        tasks: app.db.list()?,
+        tasks,
+        continuable_reviews,
         events: app.db.events(None)?,
         max_workers: app.cfg.budget.max_concurrent_agents,
         reserve_percent: app.cfg.budget.reserve_percent,
     }))
+}
+fn can_continue_review(profile: &Profile, task: &Task) -> bool {
+    task.status == "blocked"
+        && task
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Independent review needs human attention (changes)")
+        && task.attempts < profile.review_rounds
+        && config::route(profile, &task.role, task.attempts, false).is_some()
 }
 // Browser cross-origin requests are rejected. Local process access is still trusted;
 // this server is not designed for exposure to a LAN or public network.
@@ -611,6 +629,15 @@ async fn task_action(
             app.db.action(id, &["review"], "completed")?;
         }
         "dispatch" => dispatch_manual(&app, id)?,
+        "continue_review" => {
+            if !can_continue_review(&app.profile, &app.db.get(id)?) {
+                return Err(anyhow::anyhow!(
+                    "no review continuation remains in the configured budget"
+                )
+                .into());
+            }
+            app.db.continue_review(id)?;
+        }
         "resolve_decision" => {
             let decision = action
                 .feedback
@@ -913,6 +940,55 @@ fn seed_demo(app: &App) -> Result<()> {
 #[cfg(test)]
 mod workspace_metadata_tests {
     use super::*;
+
+    #[test]
+    fn review_continuation_requires_actionable_findings_and_remaining_budget() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (_, mut profile, _) = config::load(&root, Path::new("config/factory.toml")).unwrap();
+        profile.review_rounds = 3;
+        profile.route.insert("architect".into(), "sol".into());
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = db
+            .add(NewTask {
+                title: "Contract".into(),
+                role: "architect".into(),
+                objective: "Define".into(),
+                acceptance: "Validate".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        for _ in 0..2 {
+            assert!(db.claim_manual(id, "sol").unwrap());
+            db.finish(
+                id,
+                "blocked",
+                "Independent review needs human attention (changes)\nFix fixture",
+                false,
+            )
+            .unwrap();
+            if db.get(id).unwrap().attempts == 1 {
+                assert!(can_continue_review(&profile, &db.get(id).unwrap()));
+                db.continue_review(id).unwrap();
+            }
+        }
+        let task = db.get(id).unwrap();
+        assert!(can_continue_review(&profile, &task));
+        db.continue_review(id).unwrap();
+        assert_eq!(db.get(id).unwrap().attempts, 2);
+        assert!(db.claim_manual(id, "astra").unwrap());
+        db.finish(
+            id,
+            "blocked",
+            "Independent review needs human attention (changes)\nFix fixture",
+            false,
+        )
+        .unwrap();
+        assert!(!can_continue_review(&profile, &db.get(id).unwrap()));
+        let mut decision = task;
+        decision.summary = Some("Implementation brief needs a human decision. NEEDS_HUMAN".into());
+        assert!(!can_continue_review(&profile, &decision));
+    }
 
     #[test]
     fn prepared_workspace_is_visible_to_review_without_changing_attempt_index() {

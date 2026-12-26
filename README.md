@@ -142,6 +142,8 @@ The reviewer runs in a disposable Git checkout with workspace-write permissions.
 
 The reviewer is instructed to leave source files unchanged. Excude checks the copied source against the task worktree afterward and rejects reviews with source changes or new non-ignored files. The original worktree remains the source of truth. The disposable checkout is removed after review. Tests may still need locally available dependencies and tools, and sandbox network restrictions can prevent installation.
 
+The game profile permits up to three builder/reviewer attempts. Actionable `changes` verdicts are queued automatically while both the review budget and model ladder permit another attempt. A previously blocked task can use **Continue review loop** after a profile update if an attempt remains. This preserves the attempt count and findings. Human decisions and infrastructure blockers still require operator attention. Model escalation can consume more allowance, and normal quota checks still apply.
+
 ## Quality gates / profiles
 
 Profiles define roles, contracts and quality gates for a project. The included native, web and game profiles show how to configure different workloads. Gate programs and arguments are defined in the trusted local profile. Browser installation needs registry access. Enabling local gate programs executes their repository scripts with your user's privileges; review them first, and use an isolated build environment for untrusted changes.
