@@ -232,3 +232,14 @@
 #decision-form { display: grid; gap: 8px; }
 #decision-form textarea { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 10px; resize: vertical; }
 #decision-form button { justify-self: start; }
+.dispatch-explanation { margin: 8px 0; padding: 10px 12px; border-left: 3px solid var(--amber); background: var(--panel-2); color: var(--sub); font-size: 12px; overflow-wrap: anywhere; }
+
+.usage-tabs { display:flex; gap:4px; margin:0 20px 15px; padding:4px; border:1px solid var(--line); border-radius:8px; }
+.usage-tabs button { flex:1; background:transparent; color:var(--sub); border:0; padding:7px; font-size:12px; }
+.usage-tabs button[aria-pressed="true"] { background:var(--panel-2); color:var(--text); }
+#usage-overview, #budget-panel { margin:0 20px 16px; }
+#usage-overview > div:not(.window), #usage-overview > dl { margin:0 0 14px; }
+#budget-form { display:grid; gap:7px; }
+#budget-form label { margin:0; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+#budget-form input { width:75px; padding:6px 8px; }
+#budget-source { margin-top:10px; }

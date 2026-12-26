@@ -6,6 +6,32 @@ const { JSDOM } = require("jsdom");
 const ui = path.join(__dirname, "..");
 const read = name => fs.readFileSync(path.join(ui, name), "utf8");
 
+test("dispatch budget can be edited and restored in preview", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  await tick();
+  window.document.querySelector("#budget-tab").click();
+  assert.equal(window.document.querySelector("#budget-panel").hidden,false);
+  const form=window.document.querySelector("#budget-form"), field=form.elements.namedItem("conservation_percent");
+  assert.equal(field.value,"40");
+  field.value="30";field.dispatchEvent(new window.Event("input",{bubbles:true}));
+  run("render()");
+  assert.equal(field.value,"30");
+  form.dispatchEvent(new window.Event("submit",{bubbles:true,cancelable:true}));
+  await tick();
+  assert.equal(run("mock.budget_settings.conservation_percent"),30);
+  assert.equal(run("mock.budget_overridden"),true);
+  window.document.querySelector("#reset-budget").click();
+  await tick();
+  assert.equal(field.value,"40");
+  assert.equal(run("mock.budget_overridden"),false);
+  dom.window.close();
+});
+
 test("human decision blockers offer a decision form and queue continuation", async () => {
   const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
   const {window}=dom;

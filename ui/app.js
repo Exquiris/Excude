@@ -4,7 +4,9 @@ const esc = val => String(val ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&
 const preview = location.protocol === "file:" || new URLSearchParams(location.search).has("preview");
 const roles = ["planner","architect","native","qa","performance","integration"];
 const priorities = ["Low","Normal","High","Critical"];
+const defaultBudget = {max_concurrent_agents:4,conservation_percent:40,priority_only_percent:20,checkpoint_percent:10,pause_percent:5,reserve_percent:10};
 const mock = { messages:[], lessons:[], project:"Example project",profile:"Native application",mode:"mock",roles,paused:false,max_workers:4,reserve_percent:10,
+  budget_settings:{...defaultBudget},budget_overridden:false,
   quota:{source:"mock",windows:[{label:"5-hour allowance",remaining:68,reset_at:Date.now()/1000+9000},{label:"Weekly allowance",remaining:42,reset_at:Date.now()/1000+274000}]},
   tasks:[],events:[] };
 const sample = [
@@ -23,7 +25,8 @@ if(preview){
 }
 function demoDecision(){
   const remaining=Math.min(...mock.quota.windows.map(w=>w.remaining));
-  return remaining<=5?{limit:0,reason:"Allowance near exhaustion",conservative:true,priority_only:true}:remaining<=10?{limit:0,reason:"Checkpoint/reserve threshold; no new work",conservative:true,priority_only:true}:remaining<=20?{limit:1,reason:"Priority-only mode",priority_only:true,conservative:true}:remaining<=40?{limit:2,reason:"Conservation mode",conservative:true}: {limit:4,reason:"Normal operation",conservative:false};
+  const b=mock.budget_settings;
+  return remaining<=b.pause_percent?{limit:0,reason:"Allowance near exhaustion",conservative:true,priority_only:true}:remaining<=Math.max(b.checkpoint_percent,b.reserve_percent)?{limit:0,reason:"Checkpoint/reserve threshold; no new work",conservative:true,priority_only:true}:remaining<=b.priority_only_percent?{limit:1,reason:"Priority-only mode",priority_only:true,conservative:true}:remaining<=b.conservation_percent?{limit:Math.min(2,b.max_concurrent_agents),reason:"Conservation mode",conservative:true}: {limit:b.max_concurrent_agents,reason:"Normal operation",conservative:false};
 }
 function finishMock(t){t.status="review";t.summary="Simulated result only. No Codex request or files changed.";event(t.id,"Workflow stage builder completed");event(t.id,"Mock worker finished; awaiting review");}
 if(preview)setInterval(()=>{
@@ -40,6 +43,14 @@ if(preview)setInterval(()=>{
 },1000);
 async function api(path,body,method){
   if(preview){
+    if(path==="/api/budget"||path==="/api/budget/reset"){
+      const b=path.endsWith("/reset")?{...defaultBudget}:body;
+      if(!b||!Number.isInteger(b.max_concurrent_agents)||b.max_concurrent_agents<1||b.max_concurrent_agents>16||
+        ["pause_percent","checkpoint_percent","priority_only_percent","conservation_percent","reserve_percent"].some(k=>!Number.isInteger(b[k])||b[k]<0||b[k]>100)||
+        !(b.pause_percent<=b.checkpoint_percent&&b.checkpoint_percent<=b.priority_only_percent&&b.priority_only_percent<=b.conservation_percent))throw Error("Invalid dispatch budget thresholds.");
+      mock.budget_settings={...b};mock.budget_overridden=path==="/api/budget";mock.max_workers=b.max_concurrent_agents;mock.reserve_percent=b.reserve_percent;
+      return {ok:true};
+    }
     if(path==="/api/lessons"){
       if(body===undefined)return {lessons:structuredClone(mock.lessons)};
       const id=Math.max(0,...mock.lessons.map(l=>l.id))+1;
@@ -103,11 +114,14 @@ function render(){
   $("quota-windows").innerHTML=q.windows.map(w=>'<div class="window"><div class="window-label"><span>'+esc(w.label)+'</span><strong>'+esc(w.remaining)+'%</strong></div><div class="track"><div class="fill '+(w.remaining<=10?"danger":w.remaining<=40?"warn":"")+'" style="width:'+Math.min(100,Math.max(0,Number(w.remaining)))+'%"></div></div><div class="reset-label">'+esc(remainingLabel(w))+'</div></div>').join("")||'<div class="empty">No usable quota windows.</div>';
   $("policy").textContent=(q.error?q.error+" · ":"")+data.dispatch.reason;$("policy").classList.toggle("warn",data.dispatch.limit===0||data.dispatch.conservative);
   $("worker-limit").textContent=data.paused?0:data.dispatch.limit;$("reserve").textContent=data.reserve_percent+"%";$("mock-controls").hidden=data.mode!=="mock";
+  if(data.budget_settings&&!budgetDirty) fillBudget(data.budget_settings);
+  $("budget-source").textContent=data.budget_overridden?"Saved in the factory database.":"Using configuration defaults.";
   if(!$("task-dialog").open)$("role").innerHTML=data.roles.map(r=>'<option>'+esc(r)+'</option>').join("");
   renderDetail();
   window.ExcudeWorkflow?.render(data);
 }
 function dispatchReason(task){
+  if(data.dispatch_reasons?.[task.id])return data.dispatch_reasons[task.id];
   const waiting=task.dependencies.filter(id=>!data.tasks.some(t=>t.id===id&&t.status==="completed"));
   if(waiting.length)return "Waiting for tasks "+waiting.map(id=>"#"+id).join(", ");
   if(data.dispatch.limit===0)return data.dispatch.reason;
@@ -142,10 +156,16 @@ function renderDetail(){
   }
   $("detail-caption").textContent="Task #"+t.id+" · "+t.role;
   const canContinue=(data.continuable_reviews||[]).includes(t.id);
+  let dispatchExplanation=t.status==="queued"?dispatchReason(t):"";
+  if(dispatchExplanation.includes("Conservation mode")){
+    const window=[...(data.quota.windows||[])].sort((a,b)=>a.remaining-b.remaining)[0];
+    if(window?.reset_at)dispatchExplanation+=" Next reported reset: "+new Date(window.reset_at*1000).toLocaleString()+".";
+  }
   const buttons=needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
   $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(t.status)+'</div><div class="detail-grid">'+
     [["Role",t.role],["Model",t.model||"Not assigned"],["Attempts",t.attempts],["Dependencies",t.dependencies.join(", ")||"None"],["Branch",t.branch||"—"],["Thread",t.thread_id||"—"],["Worktree",t.worktree||"—"]].map(([k,v])=>'<div><div class="dt">'+esc(k)+'</div><div class="dd">'+esc(v)+'</div></div>').join("")+
     '</div><div class="dt">Objective</div><p class="detail-text">'+esc(t.objective)+'</p><div class="dt">Acceptance criteria</div><p class="detail-text">'+esc(t.acceptance)+'</p>'+(t.summary?'<div class="dt">Latest result</div><div id="worker-summary" class="markdown-body"></div>':"")+
+    (dispatchExplanation?'<p class="dispatch-explanation">'+esc(dispatchExplanation)+'</p>':"")+
     '<div class="detail-actions">'+buttons+'</div>';
   if(t.summary)ExcudeRender.markdown($("worker-summary"),t.summary);
   $("review-actions").innerHTML=buttons;
@@ -449,6 +469,37 @@ $("decision-form").onsubmit=async e=>{
 $("show-global").onclick=()=>{globalLog=true;if(data)renderEvents().catch(e=>notice(e.message,true));};
 $("mock-range").oninput=()=>{$("mock-value").textContent=$("mock-range").value+"%";};
 $("mock-apply").onclick=()=>mutate("/api/mock/quota",{remaining:Number($("mock-range").value)}).catch(()=>{});
+let budgetDirty=false;
+function fillBudget(settings){
+  const form=$("budget-form");
+  for(const [key,value] of Object.entries(settings)){
+    const field=form.elements.namedItem(key);if(field)field.value=value;
+  }
+}
+function showUsageTab(budget){
+  $("usage-overview").hidden=budget;$("budget-panel").hidden=!budget;
+  $("usage-tab").setAttribute("aria-pressed",String(!budget));
+  $("budget-tab").setAttribute("aria-pressed",String(budget));
+}
+$("usage-tab").onclick=()=>showUsageTab(false);
+$("budget-tab").onclick=()=>showUsageTab(true);
+$("budget-form").oninput=()=>{budgetDirty=true;};
+$("budget-form").onsubmit=async e=>{
+  e.preventDefault();const form=e.target, settings=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,Number(v)]));
+  const button=form.querySelector('[type="submit"]');button.disabled=true;
+  try{
+    await mutate("/api/budget",settings);budgetDirty=false;$("budget-error").textContent="";
+    if(data?.budget_settings)fillBudget(data.budget_settings);
+    notice("Dispatch budget saved");
+  }catch(error){$("budget-error").textContent=error.message;}finally{button.disabled=false;}
+};
+$("reset-budget").onclick=async()=>{
+  try{
+    await mutate("/api/budget/reset",{});budgetDirty=false;$("budget-error").textContent="";
+    if(data?.budget_settings)fillBudget(data.budget_settings);
+    notice("Configured budget restored");
+  }catch(error){$("budget-error").textContent=error.message;}
+};
 let lessonItems=[], editingLesson=null;
 const lessonFields=["title","role","task_id","expected","actual","cause","next_time","evidence","confidence","status"];
 function renderLessons(){

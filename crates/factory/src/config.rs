@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -54,6 +54,45 @@ pub struct Budget {
     pub reserve_percent: u8,
     pub allow_paid_overage: bool,
     pub block_when_credits_present: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BudgetControls {
+    pub max_concurrent_agents: usize,
+    pub conservation_percent: u8,
+    pub priority_only_percent: u8,
+    pub checkpoint_percent: u8,
+    pub pause_percent: u8,
+    pub reserve_percent: u8,
+}
+impl BudgetControls {
+    pub fn from_budget(b: &Budget) -> Self {
+        Self {
+            max_concurrent_agents: b.max_concurrent_agents,
+            conservation_percent: b.conservation_percent,
+            priority_only_percent: b.priority_only_percent,
+            checkpoint_percent: b.checkpoint_percent,
+            pause_percent: b.pause_percent,
+            reserve_percent: b.reserve_percent,
+        }
+    }
+    pub fn apply(&self, b: &mut Budget) -> Result<()> {
+        if !(1..=16).contains(&self.max_concurrent_agents)
+            || !(self.pause_percent <= self.checkpoint_percent
+                && self.checkpoint_percent <= self.priority_only_percent
+                && self.priority_only_percent <= self.conservation_percent
+                && self.conservation_percent <= 100)
+            || self.reserve_percent > 100
+        {
+            bail!("Use 1–16 workers and percentages from 0–100. Pause must be at or below checkpoint, checkpoint at or below priority-only, and priority-only at or below conservation.");
+        }
+        b.max_concurrent_agents = self.max_concurrent_agents;
+        b.conservation_percent = self.conservation_percent;
+        b.priority_only_percent = self.priority_only_percent;
+        b.checkpoint_percent = self.checkpoint_percent;
+        b.pause_percent = self.pause_percent;
+        b.reserve_percent = self.reserve_percent;
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Mock {

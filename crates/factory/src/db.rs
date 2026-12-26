@@ -376,6 +376,25 @@ impl Db {
             |r| r.get::<_, String>(0),
         )? == "true")
     }
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        if let Some(value) = value {
+            conn.execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])?;
+        } else {
+            conn.execute("DELETE FROM settings WHERE key=?1", [key])?;
+        }
+        Ok(())
+    }
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         self.0.lock().unwrap().execute(
             "UPDATE settings SET value=?1 WHERE key='paused'",

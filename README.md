@@ -60,6 +60,12 @@ cargo run -p software-factory -- --config config/local.toml --live
 
 Worker processes use the local Codex CLI's `workspace-write` mode and no approval prompts. No `danger-full-access` flags are used. Codex still runs code inside your development environment, so only use repos, MCP servers and local config you trust. Live mode is not a hardened multi-tenant service. Keep the dashboard on loopback; don't port forward it or expose it to untrusted users. Do not run it on your machine with sensitive work data without considering isolation/sandbox boundaries.
 
+### Allowance and dispatch thresholds
+
+Live allowance comes from the Codex quota probe. Excude cannot set the account's remaining allowance. The mock quota slider only simulates it.
+
+Open **Usage & capacity → Dispatch budget** to adjust worker concurrency, conservation, priority-only, checkpoint, pause and reserve thresholds. Saving applies the policy to new dispatches immediately and persists it in the mode-specific factory database. **Restore configured defaults** removes the override and uses the `[budget]` values from the loaded configuration. These settings do not change your Codex account allowance or paid-overage safeguards. Lowering the conservation threshold permits more expensive models for longer and can consume allowance faster. Pause must be at or below checkpoint, checkpoint at or below priority-only, and priority-only at or below conservation.
+
 ## Queue a goal or a plan
 
 Use the **New task** button for one task. Provide role, priority, objective, acceptance and optional dependency IDs.

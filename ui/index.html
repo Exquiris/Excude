@@ -38,6 +38,10 @@
       </article>
       <aside class="panel usage-panel">
         <div class="section-header"><div><h2>Usage &amp; capacity</h2><p id="usage-source">Waiting for quota data</p></div><span class="pulse-dot" aria-hidden="true"></span></div>
+        <nav class="usage-tabs" aria-label="Usage and capacity views">
+          <button id="usage-tab" aria-pressed="true">Allowance</button><button id="budget-tab" aria-pressed="false">Dispatch budget</button>
+        </nav>
+        <section id="usage-overview">
         <div id="quota-windows"></div>
         <div class="policy" id="policy">—</div>
         <dl class="capacity"><div><dt>Worker limit</dt><dd id="worker-limit">—</dd></div><div><dt>Reserve</dt><dd id="reserve">—</dd></div></dl>
@@ -46,6 +50,23 @@
           <input id="mock-range" type="range" min="0" max="100" value="42">
           <button id="mock-apply" class="secondary full">Apply mock quota</button>
         </div>
+        </section>
+        <section id="budget-panel" hidden>
+          <p class="board-help">Adjust Excude’s dispatch policy. Live Codex allowance remains read-only. Changes can affect new work immediately.</p>
+          <form id="budget-form">
+            <label>Concurrent workers <input name="max_concurrent_agents" type="number" min="1" max="16" required></label>
+            <label>Conservation threshold (%) <input name="conservation_percent" type="number" min="0" max="100" required></label>
+            <label>High-priority only (%) <input name="priority_only_percent" type="number" min="0" max="100" required></label>
+            <label>Checkpoint threshold (%) <input name="checkpoint_percent" type="number" min="0" max="100" required></label>
+            <label>Pause threshold (%) <input name="pause_percent" type="number" min="0" max="100" required></label>
+            <label>Reserve (%) <input name="reserve_percent" type="number" min="0" max="100" required></label>
+            <p class="board-help">Pause ≤ checkpoint ≤ high-priority ≤ conservation. Lower conservation thresholds allow higher-tier models for longer.</p>
+            <p id="budget-error" class="form-error" role="alert"></p>
+            <button class="primary full" type="submit">Save dispatch budget</button>
+            <button class="secondary full" id="reset-budget" type="button">Restore configured defaults</button>
+          </form>
+          <p id="budget-source" class="board-help"></p>
+        </section>
       </aside>
     </section>
     <section class="columns details-row">

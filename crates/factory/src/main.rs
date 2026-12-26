@@ -27,6 +27,7 @@ use tokio::time::{sleep, Duration};
 #[derive(Clone)]
 struct App {
     cfg: Arc<Config>,
+    budget: Arc<Mutex<config::Budget>>,
     profile: Arc<Profile>,
     contract: Arc<String>,
     db: Db,
@@ -46,6 +47,9 @@ struct Dashboard {
     dispatch: Decision,
     tasks: Vec<Task>,
     continuable_reviews: Vec<i64>,
+    dispatch_reasons: std::collections::BTreeMap<i64, String>,
+    budget_settings: config::BudgetControls,
+    budget_overridden: bool,
     events: Vec<db::Event>,
     max_workers: usize,
     reserve_percent: u8,
@@ -148,6 +152,14 @@ async fn main() -> Result<()> {
     let lock_path = state_dir.join("running.lock");
     let _lock = InstanceLock::acquire(&lock_path)?;
     let db = Db::open(&state_dir.join("factory.db"))?;
+    let mut budget = cfg.budget.clone();
+    if let Some(value) = db.setting("budget_controls")? {
+        let controls: config::BudgetControls =
+            serde_json::from_str(&value).context("invalid saved budget settings")?;
+        controls
+            .apply(&mut budget)
+            .context("invalid saved budget settings")?;
+    }
     if cfg.provider.mode == "codex" {
         db.set_paused(true)?;
     }
@@ -158,6 +170,7 @@ async fn main() -> Result<()> {
     };
     let app = App {
         cfg: Arc::new(cfg),
+        budget: Arc::new(Mutex::new(budget)),
         profile: Arc::new(profile),
         contract: Arc::new(contract),
         db,
@@ -280,6 +293,8 @@ async fn main() -> Result<()> {
         .route("/api/tasks/{id}/file", get(task_file))
         .route("/api/tasks/{id}/action", post(task_action))
         .route("/api/control", post(control))
+        .route("/api/budget", post(update_budget))
+        .route("/api/budget/reset", post(reset_budget))
         .route("/api/mock/quota", post(mock_quota))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", app.cfg.server.port)).await?;
@@ -315,12 +330,22 @@ impl Drop for InstanceLock {
 async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Dashboard>> {
     local_mutation(&headers, app.cfg.server.port)?;
     let quota = app.quota.lock().unwrap().clone();
-    let dispatch = quota::decision(&quota, &app.cfg.budget, quota::now());
+    let budget = app.budget.lock().unwrap().clone();
+    let dispatch = quota::decision(&quota, &budget, quota::now());
     let tasks = app.db.list()?;
     let continuable_reviews = tasks
         .iter()
         .filter(|t| can_continue_review(&app.profile, t))
         .map(|t| t.id)
+        .collect();
+    let dispatch_reasons = tasks
+        .iter()
+        .filter(|t| t.status == "queued")
+        .filter_map(|t| {
+            eligible_model(&app, t, &tasks, &dispatch)
+                .err()
+                .map(|e| (t.id, e.to_string()))
+        })
         .collect();
     Ok(Json(Dashboard {
         project: app.cfg.project.name.clone(),
@@ -332,9 +357,12 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
         dispatch,
         tasks,
         continuable_reviews,
+        dispatch_reasons,
+        budget_settings: config::BudgetControls::from_budget(&budget),
+        budget_overridden: app.db.setting("budget_controls")?.is_some(),
         events: app.db.events(None)?,
-        max_workers: app.cfg.budget.max_concurrent_agents,
-        reserve_percent: app.cfg.budget.reserve_percent,
+        max_workers: budget.max_concurrent_agents,
+        reserve_percent: budget.reserve_percent,
     }))
 }
 fn can_continue_review(profile: &Profile, task: &Task) -> bool {
@@ -675,6 +703,36 @@ async fn control(
     app.db.set_paused(c.paused)?;
     Ok(Json(json!({"ok":true})))
 }
+
+async fn update_budget(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(controls): Json<config::BudgetControls>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    let _dispatch = app.dispatch_lock.lock().unwrap();
+    let mut budget = app.budget.lock().unwrap();
+    let mut updated = budget.clone();
+    controls.apply(&mut updated)?;
+    app.db
+        .set_setting("budget_controls", Some(&serde_json::to_string(&controls)?))?;
+    *budget = updated;
+    app.db
+        .event(None, "Operator updated dispatch budget settings")?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn reset_budget(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    let _dispatch = app.dispatch_lock.lock().unwrap();
+    let mut budget = app.budget.lock().unwrap();
+    app.db.set_setting("budget_controls", None)?;
+    *budget = app.cfg.budget.clone();
+    app.db.event(
+        None,
+        "Operator restored configured dispatch budget settings",
+    )?;
+    Ok(Json(json!({"ok":true})))
+}
 #[derive(Deserialize)]
 struct MockQuota {
     remaining: u8,
@@ -734,8 +792,14 @@ fn eligible_model<'a>(
         bail!("task is not queued");
     }
     let active = tasks.iter().filter(|t| t.status == "running").count();
+    if policy.limit == 0 {
+        bail!("Dispatch is paused by the quota guard: {}", policy.reason);
+    }
     if active >= policy.limit {
-        bail!("dispatch capacity unavailable: {}", policy.reason);
+        bail!(
+            "All {} worker slots are occupied. Wait for a worker to finish.",
+            policy.limit
+        );
     }
     if policy.priority_only && task.priority < 2 {
         bail!("quota policy permits high-priority tasks only");
@@ -751,7 +815,20 @@ fn eligible_model<'a>(
     let tier = config::route(&app.profile, &task.role, task.attempts, false)
         .context("model attempts exhausted; request rework after inspection")?;
     if policy.conservative && tier != "luna" {
-        bail!("quota policy cannot dispatch the required model tier");
+        let remaining = app
+            .quota
+            .lock()
+            .unwrap()
+            .remaining()
+            .map(|n| format!("{n}% remaining"))
+            .unwrap_or_else(|| "remaining allowance unknown".into());
+        let model = match tier {
+            "sol" => "Sol",
+            "astra" => "Astra",
+            _ => "Luna",
+        };
+        bail!("Task #{} needs {model}. Conservation mode allows only Luna while allowance is at or below {}% ({remaining}). Wait for the quota to refresh above that threshold, or review the budget settings.",
+            task.id, app.budget.lock().unwrap().conservation_percent);
     }
     Ok(app.cfg.provider.model(tier))
 }
@@ -777,7 +854,7 @@ fn dispatch_manual(app: &App, id: i64) -> Result<()> {
         .find(|t| t.id == id)
         .context("task not found")?;
     let quota = app.quota.lock().unwrap().clone();
-    let policy = quota::decision(&quota, &app.cfg.budget, quota::now());
+    let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
     let model = eligible_model(app, task, &tasks, &policy)?.to_owned();
     if !app.db.claim_manual(id, &model)? {
         bail!("task state changed; refresh and try again");
@@ -792,7 +869,7 @@ fn dispatch_once(app: &App) -> Result<()> {
         return Ok(());
     }
     let quota = app.quota.lock().unwrap().clone();
-    let policy = quota::decision(&quota, &app.cfg.budget, quota::now());
+    let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
     let mut tasks = app.db.list()?;
     for index in 0..tasks.len() {
         let task = &tasks[index];

@@ -46,7 +46,18 @@ with tempfile.TemporaryDirectory() as temp:
         wait_for(lambda:state(b)=="review")
         api(f"/api/tasks/{b}/action",{"action":"approve"})
         assert state(b)=="completed"
-        print("Compiled mock service: quota guard, dependency, review and completion smoke passed.")
+        controls=api("/api/dashboard")["budget_settings"]
+        controls["conservation_percent"]=30
+        api("/api/budget",controls)
+        assert api("/api/dashboard")["budget_settings"]["conservation_percent"]==30
+        proc.send_signal(signal.SIGINT);proc.communicate(timeout=5)
+        proc=subprocess.Popen([str(binary)],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        wait_for(lambda:api("/api/dashboard")["budget_overridden"])
+        assert api("/api/dashboard")["budget_settings"]["conservation_percent"]==30
+        api("/api/budget/reset",{})
+        assert not api("/api/dashboard")["budget_overridden"]
+        assert api("/api/dashboard")["budget_settings"]["conservation_percent"]==40
+        print("Compiled mock service: quota guard, workflow and persistent budget controls smoke passed.")
     finally:
         proc.send_signal(signal.SIGINT)
         try:out=proc.communicate(timeout=5)[0]
