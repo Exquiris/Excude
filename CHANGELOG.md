@@ -7,6 +7,8 @@ Notable changes to Excude are recorded here.
 ### Added
 - Add a visible status tracker for the recovery and lesson workstreams.
 - Record the first synthetic recovery walk and its missing revision/process-state fields.
+- Add revision, worktree state, attempt and explicit worker-liveness uncertainty to task handovers, with a safe recovery next step.
+- Track omitted lesson proposals, reviewer failures and timeouts in the lesson funnel; keep accepted proposals scoped to their source task.
 
 ### Fixed
 - Render Markdown line references with a source-line marker on the corresponding rendered block.
