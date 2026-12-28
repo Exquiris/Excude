@@ -1175,10 +1175,19 @@ async fn task_documents(
     } else {
         "No worktree recorded".into()
     };
+    let recovery = workspace::recovery_snapshot(&app.cfg.project.repo, &task).await;
     let markdown = format!(
-        "# Task #{} — {}\n\n**Status** {}\n\n## Objective\n\n{}\n\n## Acceptance criteria\n\n{}\n\n## Previous worker report\n\n{}\n\n## Current change status\n\n```text\n{}\n```\n\nThis handover was generated from the current task record. Inspect the patch for changes made after the worker report.",
-        task.id, task.title, task.status, task.objective, task.acceptance,
-        task.summary.as_deref().unwrap_or("No worker report recorded."), status
+        "# Task #{} — {}\n\n**Status** {}\n\n## Recovery snapshot\n\n- Attempt: {}\n- Branch: `{}`\n- Recorded revision: `{}`\n- Worktree: `{}` ({})\n- Current change status: `{}`\n- Worker liveness: unknown; the factory does not track worker process liveness.\n\n## Objective\n\n{}\n\n## Acceptance criteria\n\n{}\n\n## Previous worker report\n\n{}\n\n## Next safe step\n\nInspect the recorded revision and current worktree diff, then rerun any verification whose result is missing or still in progress. Do not assume a worker has stopped based on this record.\n",
+        task.id, task.title, task.status,
+        task.attempts,
+        recovery["branch"].as_str().unwrap_or("unavailable"),
+        recovery["revision"]
+            .as_str().unwrap_or("unavailable"),
+        recovery["worktree"].as_str().unwrap_or("not recorded"),
+        if recovery["worktree_present"].as_bool().unwrap_or(false) { "present" } else { "missing or not recorded" },
+        status,
+        task.objective, task.acceptance,
+        task.summary.as_deref().unwrap_or("No worker report recorded.")
     );
     let mut documents =
         vec![json!({"name": "handover.md", "title": "Current handover", "markdown": markdown})];
@@ -1978,13 +1987,7 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
             provider::Outcome::Blocked(s) => ("Blocked", s),
         };
         let current_task = app.db.get(task.id)?;
-        let evidence = workspace::review_diff(&app.cfg.project.repo, &current_task)
-            .await
-            .ok();
-        let status = evidence
-            .as_ref()
-            .and_then(|v| v["status"].as_str())
-            .unwrap_or("Change status unavailable");
+        let recovery = workspace::recovery_snapshot(&app.cfg.project.repo, &current_task).await;
         let checks = app
             .db
             .events(Some(task.id))?
@@ -2000,8 +2003,14 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
             .collect::<Vec<_>>()
             .join("\n");
         let handover = format!(
-            "# Task #{} — {}\n\n**Status** {}\n\n## Worker report\n\n{}\n\n## Changed files\n\n```text\n{}\n```\n\n## Verification activity\n\n{}\n\n## Human review\n\nInspect the patch and the evidence above before integrating. Review any unresolved findings and risks.\n",
-            task.id, task.title, label, report, status,
+            "# Task #{} — {}\n\n**Status** {}\n\n## Recovery snapshot\n\n- Attempt: {}\n- Branch: `{}`\n- Recorded revision: `{}`\n- Worktree: `{}` ({})\n- Current change status: `{}`\n- Worker liveness: unknown; the factory does not track worker process liveness.\n\n## Worker report\n\n{}\n\n## Verification activity\n\n{}\n\n## Next safe step\n\nInspect the recorded revision and current worktree diff, then rerun any verification whose result is missing or still in progress. Do not assume a worker has stopped based on this record.\n",
+            task.id, task.title, label, current_task.attempts,
+            recovery["branch"].as_str().unwrap_or("unavailable"),
+            recovery["revision"].as_str().unwrap_or("unavailable"),
+            recovery["worktree"].as_str().unwrap_or("not recorded"),
+            if recovery["worktree_present"].as_bool().unwrap_or(false) { "present" } else { "missing or not recorded" },
+            recovery["change_status"].as_str().unwrap_or("unavailable"),
+            report,
             if checks.is_empty() { "No configured gate evidence recorded.".into() } else { checks }
         );
         artifacts::write(dir, "handover.md", &handover)?;

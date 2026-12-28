@@ -35,6 +35,45 @@ pub async fn validate_repo(repo: &Path) -> Result<()> {
 pub async fn repo_head(repo: &Path) -> Result<String> {
     git(repo, &["rev-parse", "HEAD"]).await
 }
+
+/// Read-only recovery details for a handover. A saved branch revision is not
+/// evidence that a worker is still running; process liveness is not tracked.
+pub async fn recovery_snapshot(repo: &Path, task: &Task) -> serde_json::Value {
+    let revision = match task.branch.as_deref() {
+        Some(branch) => git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch}^{{commit}}"),
+            ],
+        )
+        .await
+        .ok(),
+        None => None,
+    };
+    let worktree = task.worktree.as_deref();
+    let present = worktree.map(Path::new).is_some_and(Path::exists);
+    let change_status = if present {
+        match git(Path::new(worktree.unwrap()), &["status", "--short"]).await {
+            Ok(status) if status.is_empty() => "clean".to_owned(),
+            Ok(status) => status,
+            Err(_) => "unavailable".to_owned(),
+        }
+    } else {
+        "unavailable".to_owned()
+    };
+    serde_json::json!({
+        "attempt": task.attempts,
+        "branch": task.branch,
+        "revision": revision,
+        "worktree": task.worktree,
+        "worktree_present": present,
+        "change_status": change_status,
+        "worker_liveness": "unknown; the factory does not track worker process liveness",
+    })
+}
+
 pub async fn prepare(db: &Db, root: &Path, repo: &Path, task: &Task) -> Result<PathBuf> {
     let paths = root.join("worktrees");
     std::fs::create_dir_all(&paths)?;
@@ -1500,6 +1539,17 @@ mod tests {
         let patch = result["patch"].as_str().unwrap();
         assert!(patch.contains("+after"));
         assert!(patch.contains("+new content"));
+        let recovery = recovery_snapshot(&root, &task).await;
+        assert_eq!(recovery["revision"].as_str().unwrap().len(), 40);
+        assert_eq!(recovery["worktree_present"], true);
+        assert_eq!(
+            recovery["worker_liveness"],
+            "unknown; the factory does not track worker process liveness"
+        );
+        assert!(recovery["change_status"]
+            .as_str()
+            .unwrap()
+            .contains("tracked.txt"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
