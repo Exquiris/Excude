@@ -533,6 +533,9 @@ async fn independent_review(
                                 .event(Some(task.id), &format!("Invalid lesson proposal: {error}"));
                         }
                     }
+                } else {
+                    let _ = db.lesson_metric("omitted");
+                    let _ = db.event(Some(task.id), "Reviewer returned no lesson proposal");
                 }
             } else {
                 let _ = db.lesson_metric("verdict_parse_failures");
@@ -540,10 +543,18 @@ async fn independent_review(
             review_decision(&message, task.attempts + 1, profile.review_rounds)
         }
         Ok(Ok(other)) => other,
-        Ok(Err(error)) => Outcome::Blocked(format!("Independent review failed: {error:#}")),
-        Err(_) => Outcome::Interrupted(
-            "Independent review timed out; inspect worker processes before retrying.".into(),
-        ),
+        Ok(Err(error)) => {
+            let _ = db.lesson_metric("reviewer_failures");
+            let _ = db.event(Some(task.id), "Independent reviewer failed to complete");
+            Outcome::Blocked(format!("Independent review failed: {error:#}"))
+        }
+        Err(_) => {
+            let _ = db.lesson_metric("reviewer_timeouts");
+            let _ = db.event(Some(task.id), "Independent reviewer timed out");
+            Outcome::Interrupted(
+                "Independent review timed out; inspect worker processes before retrying.".into(),
+            )
+        }
     }
 }
 fn review_gate_evidence(gates: &[String]) -> String {
@@ -1065,7 +1076,11 @@ if prompt.startswith("Research task"):
 elif prompt.startswith("Prepare an implementation brief"):
     stage, message = "brief", ("NEEDS_HUMAN\nChoose a compatible format" if "Decision test" in prompt else "# Brief\nImplement the requested change")
 elif prompt.startswith("Independently review"):
-    stage, message = "review", json.dumps({"verdict": "pass", "findings": []})
+    stage = "review"
+    if "Proposal test" in prompt:
+        message = json.dumps({"verdict": "pass", "findings": [], "lesson": {"title": "Check task-local evidence", "expected": "Review evidence is scoped to the task", "actual": "A synthetic run confirmed the scope", "cause": "The fixture stores proposal context per task", "next_time": "Keep proposals attached to their source task", "evidence": "Synthetic reviewer fixture", "confidence": "confirmed"}})
+    else:
+        message = json.dumps({"verdict": "pass", "findings": []})
 else:
     stage, message = "build", "## Implemented\nChange complete"
 if "Keep API stable" in prompt:
@@ -1153,6 +1168,13 @@ print(json.dumps({"type": "turn.completed"}))
         assert!(activity
             .iter()
             .any(|e| e.message.starts_with("Command cargo test ended")));
+        let metrics = db.lesson_metrics().unwrap();
+        assert_eq!(metrics.get("reviewer_invocations"), Some(&1));
+        assert_eq!(metrics.get("proposal_opportunities"), Some(&1));
+        assert_eq!(metrics.get("omitted"), Some(&1));
+        assert!(activity
+            .iter()
+            .any(|event| event.message == "Reviewer returned no lesson proposal"));
         assert_eq!(
             std::fs::read_to_string(root.join("trace")).unwrap(),
             "research:read-only\nbrief:read-only\nbuild:workspace-write\n"
@@ -1198,6 +1220,44 @@ print(json.dumps({"type": "turn.completed"}))
             .starts_with("NEEDS_HUMAN"));
         let trace = std::fs::read_to_string(root.join("trace")).unwrap();
         assert!(trace.ends_with("research:read-only\nbrief:read-only\n"));
+        let proposal_id = db
+            .add(crate::db::NewTask {
+                title: "Proposal test".into(),
+                role: "qa".into(),
+                objective: "Check lesson proposal scope".into(),
+                acceptance: "Keep proposal task scoped".into(),
+                priority: 1,
+                dependencies: vec![],
+            })
+            .unwrap();
+        db.workspace(proposal_id, root.to_str().unwrap(), "main")
+            .unwrap();
+        let proposal_task = db.get(proposal_id).unwrap();
+        let proposal_dir = artifacts::new_run(&root, proposal_id).unwrap();
+        let proposal_result = execute(Execution {
+            cfg: &cfg,
+            profile: &profile,
+            contract: &contract,
+            db: &db,
+            task: &proposal_task,
+            model: "test",
+            worktree: Some(&root),
+            state_dir: &root,
+            documents: Some(&proposal_dir),
+        })
+        .await;
+        assert!(matches!(proposal_result, Outcome::Review(_)));
+        let proposal = db
+            .lessons()
+            .unwrap()
+            .into_iter()
+            .find(|lesson| lesson.title == "Check task-local evidence")
+            .unwrap();
+        assert_eq!(proposal.task_id, Some(proposal_id));
+        assert_eq!(proposal.status, "proposed");
+        let metrics = db.lesson_metrics().unwrap();
+        assert_eq!(metrics.get("generated"), Some(&1));
+        assert_eq!(metrics.get("inserted"), Some(&1));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
