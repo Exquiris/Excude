@@ -16,8 +16,9 @@ async fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .await?;
     if !output.status.success() {
         bail!(
-            "git {}: {}",
+            "git {}: {}{}",
             args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -30,6 +31,9 @@ pub async fn validate_repo(repo: &Path) -> Result<()> {
     }
     git(repo, &["rev-parse", "--verify", "HEAD"]).await?;
     Ok(())
+}
+pub async fn repo_head(repo: &Path) -> Result<String> {
+    git(repo, &["rev-parse", "HEAD"]).await
 }
 pub async fn prepare(db: &Db, root: &Path, repo: &Path, task: &Task) -> Result<PathBuf> {
     let paths = root.join("worktrees");
@@ -554,7 +558,7 @@ pub async fn read_document(
 
 /// Integrate only the task's registered worktree into the checked-out main.
 /// The caller serializes approvals and runs verification before cleanup.
-pub async fn integrate(repo: &Path, state: &Path, task: &Task, db: &Db) -> Result<()> {
+async fn prepare_integration(repo: &Path, state: &Path, task: &Task, db: &Db) -> Result<()> {
     let branch = task.branch.as_deref().context("no task branch recorded")?;
     anyhow::ensure!(
         branch == format!("factory/task-{}", task.id),
@@ -635,12 +639,26 @@ pub async fn integrate(repo: &Path, state: &Path, task: &Task, db: &Db) -> Resul
             "potential secret file {name}; inspect it manually before approving"
         );
     }
-    if !git(path, &["status", "--porcelain"]).await?.is_empty() {
+    if merge_in_progress(path).await? {
+        let files = unmerged_files(path).await?;
+        check_conflict_markers(path, &files)?;
+        db.event(
+            Some(task.id),
+            "Approval: finalizing task conflict resolution",
+        )?;
+    }
+    if merge_in_progress(path).await? || !git(path, &["status", "--porcelain"]).await?.is_empty() {
         db.event(Some(task.id), "Approval: staging task changes")?;
         git(path, &["add", "-A", "--", "."]).await?;
-        if !git(path, &["diff", "--cached", "--name-only"])
-            .await?
-            .is_empty()
+        if merge_in_progress(path).await? {
+            git(path, &["diff", "--cached", "--check"])
+                .await
+                .context("unresolved conflict markers or whitespace errors in task merge")?;
+        }
+        if merge_in_progress(path).await?
+            || !git(path, &["diff", "--cached", "--name-only"])
+                .await?
+                .is_empty()
         {
             let message = format!(
                 "Task {}: {}",
@@ -656,6 +674,194 @@ pub async fn integrate(repo: &Path, state: &Path, task: &Task, db: &Db) -> Resul
         git(path, &["status", "--porcelain"]).await?.is_empty(),
         "task worktree still has changes after commit"
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct MergeConflict(pub String);
+impl std::fmt::Display for MergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Merge conflicts in task files; main unchanged: {}",
+            self.0
+        )
+    }
+}
+impl std::error::Error for MergeConflict {}
+
+async fn merge_in_progress(path: &Path) -> Result<bool> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .current_dir(path)
+        .output()
+        .await?;
+    Ok(output.status.success())
+}
+
+async fn unmerged_files(path: &Path) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .current_dir(path)
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "cannot inspect merge conflicts");
+    let names = String::from_utf8(output.stdout)
+        .context("non-UTF8 conflict path requires manual review")?;
+    Ok(names
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Prepare only the registered task worktree. The worker edits the conflicted
+/// files and the factory completes the merge during the next approval.
+pub async fn prepare_conflict_resolution(
+    repo: &Path,
+    state: &Path,
+    task: &Task,
+    db: &Db,
+) -> Result<String> {
+    let path = prepare(db, state, repo, task).await?;
+    if !merge_in_progress(&path).await? {
+        prepare_integration(repo, state, task, db).await?;
+        let main = repo_head(repo).await?;
+        let result = git(&path, &["merge", "--no-commit", "--no-ff", &main]).await;
+        if result.is_err() && !merge_in_progress(&path).await? {
+            return Err(result.unwrap_err()).context("could not prepare task conflict resolution");
+        }
+    }
+    let path = path.as_path();
+    let files = unmerged_files(path).await?;
+    anyhow::ensure!(
+        merge_in_progress(path).await?,
+        "task already contains current main; retry staged verification"
+    );
+    db.event(
+        Some(task.id),
+        "Prepared current main in task worktree for agent conflict resolution",
+    )?;
+    Ok(format!("The factory merged current main into this task worktree. Resolve the merge conflicts, preserving both tasks' intended changes. Conflicted files: {}. Edit conflict markers out of the files, run relevant tests, and leave the merge for the factory to commit. Do not run git merge, commit, or modify main.", if files.is_empty() { "none; inspect the merged changes".into() } else { files.join(", ") }))
+}
+
+fn check_conflict_markers(path: &Path, files: &[String]) -> Result<()> {
+    for name in files {
+        let file = path.join(name);
+        if !file.exists() {
+            continue;
+        } // Deletion can resolve a conflict.
+        let meta = std::fs::symlink_metadata(&file)?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let bytes = std::fs::read(&file)?;
+        anyhow::ensure!(
+            !bytes
+                .split(|b| *b == b'\n')
+                .any(|line| line.starts_with(b"<<<<<<< ")
+                    || line.starts_with(b">>>>>>> ")
+                    || line == b"======="),
+            "unresolved conflict markers in {name}; request conflict resolution"
+        );
+    }
+    Ok(())
+}
+
+/// Verify a prospective merge in a disposable checkout before modifying main.
+pub struct StagedIntegration {
+    sandbox: ReviewSandbox,
+    main_head: String,
+    task_head: String,
+    staged_tree: String,
+    fingerprint: String,
+}
+impl StagedIntegration {
+    pub fn path(&self) -> PathBuf {
+        self.sandbox.path()
+    }
+    pub async fn create(repo: &Path, state: &Path, task: &Task, db: &Db) -> Result<Self> {
+        prepare_integration(repo, state, task, db).await?;
+        let main_head = repo_head(repo).await?;
+        let branch = task.branch.as_deref().context("missing task branch")?;
+        let task_head = git(repo, &["rev-parse", branch]).await?;
+        let sandbox = ReviewSandbox::create(repo, &main_head).await?;
+        let checkout = sandbox.path();
+        if git(
+            &checkout,
+            &["merge-base", "--is-ancestor", &task_head, "HEAD"],
+        )
+        .await
+        .is_err()
+        {
+            if let Err(error) =
+                git(&checkout, &["merge", "--no-commit", "--no-ff", &task_head]).await
+            {
+                let files = unmerged_files(&checkout).await?;
+                if !files.is_empty() {
+                    return Err(MergeConflict(files.join(", ")).into());
+                }
+                return Err(error).context("staged merge failed; main unchanged");
+            }
+        }
+        let staged_tree = git(&checkout, &["write-tree"]).await?;
+        let fingerprint = source_fingerprint(&checkout, &main_head).await?;
+        Ok(Self {
+            sandbox,
+            main_head,
+            task_head,
+            staged_tree,
+            fingerprint,
+        })
+    }
+    pub fn identity(&self) -> Result<String> {
+        Ok(crate::manifest::digest(&serde_json::to_vec(&(
+            &self.main_head,
+            &self.task_head,
+            &self.staged_tree,
+            &self.fingerprint,
+        ))?))
+    }
+    pub async fn validate(&self, repo: &Path, task: &Task) -> Result<()> {
+        ensure_unchanged(
+            repo_head(repo).await? == self.main_head,
+            "main changed during verification",
+        )?;
+        let branch = task.branch.as_deref().context("missing task branch")?;
+        ensure_unchanged(
+            git(repo, &["rev-parse", branch]).await? == self.task_head,
+            "task branch changed during verification",
+        )?;
+        ensure_unchanged(
+            source_fingerprint(&self.path(), &self.main_head).await? == self.fingerprint,
+            "staged source changed during verification",
+        )?;
+        Ok(())
+    }
+    pub async fn apply(self, repo: &Path, state: &Path, task: &Task, db: &Db) -> Result<()> {
+        self.validate(repo, task).await?;
+        integrate(repo, state, task, db).await?;
+        let actual = git(repo, &["rev-parse", "HEAD^{tree}"]).await?;
+        ensure_unchanged(
+            actual == self.staged_tree,
+            "integrated tree differs from verified tree; inspect main",
+        )?;
+        Ok(())
+    }
+}
+fn ensure_unchanged(condition: bool, message: &str) -> Result<()> {
+    if !condition {
+        bail!("{message}");
+    }
+    Ok(())
+}
+
+pub async fn integrate(repo: &Path, state: &Path, task: &Task, db: &Db) -> Result<()> {
+    prepare_integration(repo, state, task, db).await?;
+    if !Path::new(task.worktree.as_deref().context("missing worktree")?).exists() {
+        return Ok(());
+    }
+    let branch = task.branch.as_deref().context("no task branch recorded")?;
     db.event(Some(task.id), "Approval: checking merge into main")?;
     if git(repo, &["merge-base", "--is-ancestor", branch, "HEAD"])
         .await
@@ -742,6 +948,26 @@ mod tests {
             ..db.get(id).unwrap()
         };
         (root, state, task, db)
+    }
+
+    #[tokio::test]
+    async fn integrated_gate_outputs_do_not_modify_main() {
+        let (root, _, task, _) = integration_fixture("integrated-gate-output").await;
+        let repo = root.join("repo");
+        let head = repo_head(&repo).await.unwrap();
+        let sandbox = ReviewSandbox::create(&repo, &head).await.unwrap();
+        let evidence = sandbox.path().join(".excude-review-tmp/browser-evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(evidence.join("context-loss-fallback.png"), "generated").unwrap();
+        sandbox.verify().await.unwrap();
+        assert!(git(&repo, &["status", "--porcelain"])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!repo.join(".excude-review-tmp").exists());
+        drop(sandbox);
+        std::fs::remove_dir_all(root).unwrap();
+        let _ = task;
     }
 
     #[tokio::test]
@@ -835,7 +1061,10 @@ mod tests {
         let worktree = Path::new(task.worktree.as_ref().unwrap());
         std::fs::write(worktree.join("file.txt"), "task change\n").unwrap();
         std::fs::write(worktree.join("new.txt"), "new file\n").unwrap();
-        integrate(&repo, &state, &task, &db).await.unwrap();
+        let staged = StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .unwrap();
+        staged.apply(&repo, &state, &task, &db).await.unwrap();
         assert!(worktree.exists());
         assert_eq!(
             std::fs::read_to_string(repo.join("file.txt")).unwrap(),
@@ -851,6 +1080,96 @@ mod tests {
         .unwrap();
         // A repeated approval can finish after cleanup without re-committing.
         integrate(&repo, &state, &task, &db).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_staged_verification_leaves_main_unchanged() {
+        let (root, state, task, db) = integration_fixture("staged-failure").await;
+        let repo = root.join("repo");
+        let head = repo_head(&repo).await.unwrap();
+        std::fs::write(
+            Path::new(task.worktree.as_ref().unwrap()).join("file.txt"),
+            "task change\n",
+        )
+        .unwrap();
+        let staged = StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .unwrap();
+        assert_eq!(repo_head(&repo).await.unwrap(), head);
+        let factory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (cfg, mut profile, _) =
+            crate::config::load(&factory, Path::new("config/factory.toml")).unwrap();
+        profile.gates = vec![crate::config::Gate {
+            name: "synthetic failure".into(),
+            roles: vec![],
+            program: "/usr/bin/false".into(),
+            args: vec![],
+            when_exists: None,
+        }];
+        assert!(
+            crate::provider::run_gates(&cfg, &profile, &db, &task, &staged.path())
+                .await
+                .is_err()
+        );
+        profile.mock_only = true;
+        assert!(
+            crate::provider::run_gates(&cfg, &profile, &db, &task, &staged.path())
+                .await
+                .is_err()
+        );
+        assert_eq!(repo_head(&repo).await.unwrap(), head);
+        std::fs::write(
+            staged.path().join("file.txt"),
+            "verification changed source\n",
+        )
+        .unwrap();
+        assert!(staged.apply(&repo, &state, &task, &db).await.is_err());
+        assert_eq!(repo_head(&repo).await.unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "base\n"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn parallel_task_conflict_can_be_resolved_and_verified() {
+        let (root, state, task, db) = integration_fixture("conflict-resolution").await;
+        let repo = root.join("repo");
+        let worktree = Path::new(task.worktree.as_ref().unwrap());
+        // Both tasks started from the same base. The first lands before the second.
+        std::fs::write(worktree.join("file.txt"), "second task\n").unwrap();
+        std::fs::write(repo.join("file.txt"), "first task\n").unwrap();
+        git(&repo, &["add", "file.txt"]).await.unwrap();
+        git(&repo, &["commit", "-m", "first task"]).await.unwrap();
+        let first_head = repo_head(&repo).await.unwrap();
+        let error = StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.downcast_ref::<MergeConflict>().is_some());
+        assert_eq!(repo_head(&repo).await.unwrap(), first_head);
+        let instructions = prepare_conflict_resolution(&repo, &state, &task, &db)
+            .await
+            .unwrap();
+        assert!(instructions.contains("file.txt"));
+        assert!(merge_in_progress(worktree).await.unwrap());
+        assert!(StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .is_err());
+        assert_eq!(repo_head(&repo).await.unwrap(), first_head);
+        // Simulate the agent preserving both changes in the task worktree.
+        std::fs::write(worktree.join("file.txt"), "first task\nsecond task\n").unwrap();
+        let staged = StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .unwrap();
+        assert_eq!(repo_head(&repo).await.unwrap(), first_head);
+        staged.apply(&repo, &state, &task, &db).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "first task\nsecond task\n"
+        );
+        remove_integrated(&repo, &task).await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

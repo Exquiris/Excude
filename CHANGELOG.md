@@ -4,7 +4,19 @@ Notable changes to Excude are recorded here.
 
 ## Unreleased
 
+## 0.0.1 — 2026-12-28
+
+### Fixed
+- Route staged merge conflicts to agent rework with the latest `main` changes in the task worktree. Keep the dashboard available and reject unresolved conflict markers before integration.
+- Run integrated and on-demand verification in disposable checkouts, with browser evidence outside tracked files, so verification cannot dirty `main` and block later approvals.
+
 ### Added
+- Add bounded, mock-only objective contracts, task proposals, scheduling controls, message views and fixed-plan import with transactional validation.
+- Add security execution manifests, read-only objective preflight, synthetic evidence binding and bounded artifact-return validation. Live objective execution remains blocked pending a reviewed authority and containment boundary.
+- Add synthetic lab lifecycle, protected approval interface checks, evidence retention, qualification verification and a read-only lab dashboard. These checks do not authorize live dispatch.
+- Document the disposable VM qualification fixture, its host-specific results and remaining limits.
+- Separate staged verification from explicit integration. Verify the prospective merge in a disposable checkout and recheck the verified tree before merging into local `main`.
+- **Ask agent to resolve conflicts** in the task inspector after staged verification detects a conflict.
 - **Dispatch budget tab** in Usage & capacity lets operators update worker limits and quota thresholds, with persistent overrides and a reset to configured defaults.
 - **Continue review loop** resumes eligible blocked reviews with their existing findings and attempt count.
 - Human-decision blockers now offer a decision form that records the operator's choice and queues continuation.
@@ -25,6 +37,9 @@ Notable changes to Excude are recorded here.
 - Worker handoffs and planner questions in task threads, with recent messages included in subsequent Codex stages.
 
 ### Changed
+- Preserve completed mock objective work across contract amendments and expose pause, cancellation and escalation state.
+- Retain quota waits across restarts without consuming task attempts, and display reset estimates when available.
+- Expand security discovery profiles, validation and synthetic verification fixtures while keeping security execution mock-only.
 - Queued tasks show why dispatch is unavailable, including the required model and conservation threshold.
 - Game reviews can run up to three attempts. Blocked review findings can continue within the remaining budget without resetting attempts.
 - Human-decision blockers require a recorded decision before rework can be queued. Subsequent planning receives that decision.

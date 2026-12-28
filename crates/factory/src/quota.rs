@@ -1,6 +1,6 @@
 use crate::config::{Budget, Config};
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     process::Stdio,
@@ -18,14 +18,14 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Window {
     pub label: String,
     pub remaining: u8,
     pub reset_at: Option<u64>,
     pub minutes: Option<u64>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Quota {
     pub source: String,
     pub windows: Vec<Window>,
@@ -33,6 +33,52 @@ pub struct Quota {
     pub credits_present: bool,
     pub blocked: bool,
     pub error: Option<String>,
+}
+
+/// A reset is only an estimate; a fresh snapshot must still authorize dispatch.
+pub fn expected_reset(q: &Quota, b: &Budget, time: u64) -> Option<u64> {
+    if q.error.is_some()
+        || time.saturating_sub(q.observed_at) > b.max_snapshot_age_secs
+        || (!b.allow_paid_overage && b.block_when_credits_present && q.credits_present)
+    {
+        return None;
+    }
+    let threshold = b
+        .pause_percent
+        .max(b.checkpoint_percent)
+        .max(b.reserve_percent);
+    let relevant: Vec<_> = q
+        .windows
+        .iter()
+        .filter(|w| q.blocked || w.remaining <= threshold)
+        .collect();
+    if relevant.is_empty()
+        || relevant
+            .iter()
+            .any(|w| w.reset_at.is_none_or(|t| t <= time))
+    {
+        return None;
+    }
+    relevant.iter().filter_map(|w| w.reset_at).max()
+}
+
+pub fn reset_below(q: &Quota, threshold: u8, time: u64) -> Option<u64> {
+    if q.error.is_some() || q.blocked || q.source == "unknown" {
+        return None;
+    }
+    let relevant: Vec<_> = q
+        .windows
+        .iter()
+        .filter(|w| w.remaining <= threshold)
+        .collect();
+    if relevant.is_empty()
+        || relevant
+            .iter()
+            .any(|w| w.reset_at.is_none_or(|t| t <= time))
+    {
+        return None;
+    }
+    relevant.iter().filter_map(|w| w.reset_at).max()
 }
 impl Quota {
     pub fn unknown(error: impl Into<String>) -> Self {
@@ -285,5 +331,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decision(&q, &budget(), now()).limit, 0);
+    }
+    #[test]
+    fn reset_estimate_requires_all_restrictive_windows_and_fresh_telemetry() {
+        let mut q = parse_snapshot(&json!({"rateLimits": {
+            "primary": {"usedPercent": 92, "resetsAt": 1200},
+            "secondary": {"usedPercent": 95, "resetsAt": 1800}
+        }}))
+        .unwrap();
+        q.observed_at = 1000;
+        assert_eq!(expected_reset(&q, &budget(), 1000), Some(1800));
+        assert_eq!(expected_reset(&q, &budget(), 1181), None);
+        assert_eq!(expected_reset(&q, &budget(), 1200), None);
+        q.windows[0].reset_at = None;
+        assert_eq!(expected_reset(&q, &budget(), 1000), None);
+        assert_eq!(decision(&q, &budget(), 1000).limit, 0);
     }
 }

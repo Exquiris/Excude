@@ -64,6 +64,8 @@ Worker processes use the local Codex CLI's `workspace-write` mode and no approva
 
 Live allowance comes from the Codex quota probe. Excude cannot set the account's remaining allowance. The mock quota slider only simulates it.
 
+When quota prevents dispatch, queued tasks wait without consuming attempts or execution time. The dashboard shows the wait reason and the expected reset when known. The scheduler resumes on a fresh eligible quota snapshot; manual pause still takes precedence. Wait information and mock quota settings survive restarts. Live startup remains paused for operator review.
+
 Open **Usage & capacity → Dispatch budget** to adjust worker concurrency, conservation, priority-only, checkpoint, pause and reserve thresholds. Saving applies the policy to new dispatches immediately and persists it in the mode-specific factory database. **Restore configured defaults** removes the override and uses the `[budget]` values from the loaded configuration. These settings do not change your Codex account allowance or paid-overage safeguards. Lowering the conservation threshold permits more expensive models for longer and can consume allowance faster. Pause must be at or below checkpoint, checkpoint at or below priority-only, and priority-only at or below conservation.
 
 ## Queue a goal or a plan
@@ -130,7 +132,7 @@ The live activity feed shows recent events for the selected task or all tasks. C
 
 ## Approval and integration (live)
 
-Each task has an isolated worktree under `.factory/codex/worktrees/task-ID`, on `factory/task-ID`. Inspect the documents, changed files and patch in the dashboard. **Approve and merge** asks for confirmation, then commits the task changes, merges the branch into the checked-out project `main`, runs the configured gates on that checkout, and removes the task worktree after verification. The branch remains available in Git. Only explicit operator approval triggers this flow.
+Each task has an isolated worktree under `.factory/codex/worktrees/task-ID`, on `factory/task-ID`. Inspect the documents, changed files and patch in the dashboard. **Run staged verification** checks a disposable merge and leaves the task in review with `main` unchanged. After a successful staged check and human review, **Integrate verified tree** rechecks the same tree, merges it into `main` and removes the task worktree. Re-running staged verification repeats the configured gates. The branch remains available in Git. Only explicit operator action triggers integration.
 
 The project checkout must be on `main` with no tracked changes. Excude checks worktree ownership and preflights merge conflicts. If a merge or verification fails, it retains the worktree and reports the error. A failed post-merge check can leave the merge on `main`; inspect the activity and fix the failure before retrying. Excude never pushes or publishes. Dispatch can remain paused during approval.
 
@@ -184,3 +186,17 @@ Live execution requires a compatible Codex CLI, account access and locally confi
 ## Contributing and security
 
 See the [Changelog](CHANGELOG.md) for recent changes, [Contributing](CONTRIBUTING.md) for development checks, [Security](SECURITY.md) for reporting and deployment precautions, and [LICENSE](LICENSE) for the MIT license.
+
+## Bounded autonomy (mock only)
+
+The [implementation plan and verification](docs/BOUNDED-AUTONOMY-PLAN.md) describe objective contracts, synthetic follow-ups and the dashboard. Run `cargo build` followed by `python3 scripts/evaluate_autonomy_mock.py` for an isolated comparison. Live autonomous execution is unavailable.
+
+For the live objective prerequisite and read-only plan check, see
+[Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md). Live objective
+dispatch remains blocked pending a verified authority and containment boundary.
+
+The [trusted worker boundary report](docs/TRUSTED-WORKER-BOUNDARY.md) records
+the implemented protocol checks, failed native probe and remaining live blockers.
+
+
+[Disposable VM qualification](docs/VM-QUALIFICATION.md) documents the synthetic-only Apple Virtualization lab and its limits.

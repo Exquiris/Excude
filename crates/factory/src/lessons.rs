@@ -1,6 +1,6 @@
 use crate::db::{Db, Task};
 use anyhow::{bail, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -99,6 +99,25 @@ impl LessonInput {
 }
 
 impl Db {
+    pub fn lesson_metric(&self, name: &str) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO lesson_metrics(name,count) VALUES (?1,1) ON CONFLICT(name) DO UPDATE SET count=count+1",
+            [name],
+        )?;
+        Ok(())
+    }
+    pub fn lesson_metrics(&self) -> Result<std::collections::BTreeMap<String, i64>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name,count FROM lesson_metrics ORDER BY name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn retrospective_signals(&self) -> Result<Vec<(i64, i64, String)>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT task_id,attempt,kind FROM retrospective_signals ORDER BY created DESC LIMIT 200")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     pub fn lessons(&self) -> Result<Vec<Lesson>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id,task_id,created_at,updated_at,role,title,expected,actual,cause,next_time,evidence,confidence,status,
@@ -132,8 +151,10 @@ impl Db {
     pub fn insert_lesson(&self, lesson: &LessonInput) -> Result<i64> {
         lesson.validate()?;
         let conn = self.0.lock().unwrap();
-        conn.execute("INSERT OR IGNORE INTO lessons(task_id,role,title,expected,actual,cause,next_time,evidence,confidence,status,dedup_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        let inserted = conn.execute("INSERT OR IGNORE INTO lessons(task_id,role,title,expected,actual,cause,next_time,evidence,confidence,status,dedup_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![lesson.task_id,lesson.role,lesson.title,lesson.expected,lesson.actual,lesson.cause,lesson.next_time,lesson.evidence,lesson.confidence,lesson.status,lesson.key()])?;
+        conn.execute("INSERT INTO lesson_metrics(name,count) VALUES (?1,1) ON CONFLICT(name) DO UPDATE SET count=count+1",
+            [if inserted == 0 { "duplicates" } else { "inserted" }])?;
         Ok(conn.query_row(
             "SELECT id FROM lessons WHERE dedup_key=?1",
             [lesson.key()],
@@ -143,10 +164,16 @@ impl Db {
     pub fn update_lesson(&self, id: i64, lesson: &LessonInput) -> Result<()> {
         lesson.validate()?;
         let conn = self.0.lock().unwrap();
+        let previous: Option<String> = conn
+            .query_row("SELECT status FROM lessons WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
         let changed = conn.execute("UPDATE lessons SET task_id=?2,role=?3,title=?4,expected=?5,actual=?6,cause=?7,next_time=?8,evidence=?9,confidence=?10,status=?11,dedup_key=?12,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
             params![id,lesson.task_id,lesson.role,lesson.title,lesson.expected,lesson.actual,lesson.cause,lesson.next_time,lesson.evidence,lesson.confidence,lesson.status,lesson.key()])?;
         if changed == 0 {
             bail!("lesson not found");
+        }
+        if previous.as_deref() != Some("active") && lesson.status == "active" {
+            conn.execute("INSERT INTO lesson_metrics(name,count) VALUES ('activated',1) ON CONFLICT(name) DO UPDATE SET count=count+1", [])?;
         }
         Ok(())
     }
@@ -208,6 +235,7 @@ impl Db {
                     "INSERT OR IGNORE INTO lesson_uses(lesson_id,task_id,attempt,stage) VALUES (?1,?2,?3,?4)",
                     params![lesson.id, task.id, (task.attempts + 1) as i64, stage],
                 )?;
+                self.lesson_metric("retrievals")?;
             }
         }
         Ok(out)

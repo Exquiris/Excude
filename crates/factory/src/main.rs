@@ -1,9 +1,23 @@
 mod artifacts;
+mod autonomy;
+mod backend;
+mod boundary;
 mod config;
 mod db;
+#[allow(dead_code)] // Protected authority and VM adapter remain unconnected to live dispatch.
+mod lab_authority;
+#[allow(dead_code)] // Synthetic controller awaiting a qualified platform adapter.
+mod lab_controller;
+#[allow(dead_code)] // Synthetic evidence store awaiting a qualified lab lifecycle.
+mod lab_evidence;
+mod lab_manifest;
+mod lab_qualification;
 mod lessons;
+mod manifest;
+mod objective_plan;
 mod provider;
 mod quota;
+mod vm_backend;
 mod workspace;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -13,12 +27,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use backend::ExecutionBackend;
 use config::{Config, Profile};
 use db::{Db, NewTask, Task};
 use quota::{Decision, Quota};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -26,6 +42,8 @@ use tokio::time::{sleep, Duration};
 
 #[derive(Clone)]
 struct App {
+    root: PathBuf,
+    config_path: PathBuf,
     cfg: Arc<Config>,
     budget: Arc<Mutex<config::Budget>>,
     profile: Arc<Profile>,
@@ -33,8 +51,16 @@ struct App {
     db: Db,
     quota: Arc<Mutex<Quota>>,
     state_dir: PathBuf,
+    manifests: Option<manifest::ContextFiles>,
+    sessions: Arc<Mutex<std::collections::HashMap<i64, tokio::sync::watch::Sender<bool>>>>,
     integration_lock: Arc<tokio::sync::Mutex<()>>,
     dispatch_lock: Arc<Mutex<()>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct QuotaWait {
+    reason: String,
+    expected_reset_at: Option<u64>,
 }
 #[derive(Serialize)]
 struct Dashboard {
@@ -42,9 +68,14 @@ struct Dashboard {
     profile: String,
     mode: String,
     roles: Vec<String>,
+    approval_roles: Vec<String>,
+    routes: std::collections::BTreeMap<String, String>,
+    workflows: std::collections::BTreeMap<String, Vec<String>>,
     paused: bool,
     quota: Quota,
     dispatch: Decision,
+    quota_wait: Option<QuotaWait>,
+    task_quota_waits: std::collections::BTreeMap<i64, QuotaWait>,
     tasks: Vec<Task>,
     continuable_reviews: Vec<i64>,
     dispatch_reasons: std::collections::BTreeMap<i64, String>,
@@ -70,6 +101,125 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 type ApiResult<T> = std::result::Result<T, ApiError>;
+
+fn autonomy_available(app: &App) -> Result<()> {
+    if app.cfg.provider.mode != "mock" || app.manifests.is_some() {
+        bail!("bounded autonomy is available only in non-manifest mock mode");
+    }
+    Ok(())
+}
+async fn list_objectives(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let mut value = app.db.objectives()?;
+    value["defaults"] = json!({"repository":app.cfg.project.repo.to_string_lossy(),
+        "roles":app.profile.roles.iter().filter(|r| !app.profile.approval_roles.contains(r)).collect::<Vec<_>>()});
+    Ok(Json(value))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectiveMessage {
+    kind: String,
+    body: String,
+    reply_to: Option<i64>,
+}
+async fn objective_message(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(message): Json<ObjectiveMessage>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    Ok(Json(
+        json!({"id":app.db.objective_message(id,&message.kind,&message.body,message.reply_to)?}),
+    ))
+}
+async fn lesson_metrics(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    Ok(Json(
+        json!({"metrics":app.db.lesson_metrics()?,"retrospective_signals":app.db.retrospective_signals()?}),
+    ))
+}
+async fn start_objective(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(start): Json<autonomy::Start>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let repo = app.cfg.project.repo.to_string_lossy();
+    let id = app.db.start_objective(start, &repo, &app.profile)?;
+    app.wake.notify_one();
+    Ok(Json(
+        json!({"id":id,"authority":"local_api_unverified","execution":"mock_only"}),
+    ))
+}
+async fn import_objective_plan(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(plan): Json<objective_plan::Plan>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let _guard = app.dispatch_lock.lock().unwrap();
+    Ok(Json(app.db.import_mock_plan(
+        &plan,
+        &app.cfg,
+        &app.profile,
+    )?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectiveAction {
+    action: String,
+    decision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectiveAmendment {
+    expected_revision: i64,
+    contract: autonomy::Contract,
+    reason: String,
+    #[serde(default)]
+    retry_proposals: Vec<i64>,
+}
+async fn amend_objective(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(amendment): Json<ObjectiveAmendment>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let _guard = app.dispatch_lock.lock().unwrap();
+    let revision = app.db.amend_objective(
+        id,
+        amendment.expected_revision,
+        amendment.contract,
+        &amendment.reason,
+        &amendment.retry_proposals,
+        &app.cfg.project.repo.to_string_lossy(),
+        &app.profile,
+    )?;
+    Ok(Json(
+        json!({"revision":revision,"authority":"local_api_unverified","status":"paused"}),
+    ))
+}
+async fn objective_action(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(action): Json<ObjectiveAction>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let _guard = app.dispatch_lock.lock().unwrap();
+    app.db
+        .objective_action(id, &action.action, action.decision.as_deref())?;
+    app.wake.notify_one();
+    Ok(Json(json!({"ok":true,"authority":"local_api_unverified"})))
+}
 
 async fn list_lessons(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
@@ -114,12 +264,18 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live]");
+        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live | --check-objective-plan PLAN.json | --check-lab-manifest MANIFEST.json | --check-lab-cleanup MANIFEST.json REPORT.json | --check-vm-preflight]");
         return Ok(());
     }
     let root = std::env::current_dir()?.canonicalize()?;
     let mut path = PathBuf::from("config/factory.toml");
     let mut live = false;
+    let mut check_plan: Option<PathBuf> = None;
+    let mut qualify_vm = false;
+    let mut check_lab = None;
+    let mut check_lab_cleanup = None;
+    let mut check_vm_preflight = false;
+    let mut demo_lab = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -128,12 +284,161 @@ async fn main() -> Result<()> {
                 path = PathBuf::from(args.get(i).context("--config needs a path")?);
             }
             "--live" => live = true,
+            "--qualify-vm" => qualify_vm = true,
+            "--check-vm-preflight" => check_vm_preflight = true,
+            "--demo-lab-controller" => demo_lab = true,
+            "--check-lab-manifest" => {
+                i += 1;
+                check_lab = Some(PathBuf::from(
+                    args.get(i)
+                        .context("--check-lab-manifest needs a JSON file")?,
+                ));
+            }
+            "--check-lab-cleanup" => {
+                i += 1;
+                let manifest = PathBuf::from(
+                    args.get(i)
+                        .context("--check-lab-cleanup needs a manifest path")?,
+                );
+                i += 1;
+                let report = PathBuf::from(
+                    args.get(i)
+                        .context("--check-lab-cleanup needs a report path")?,
+                );
+                check_lab_cleanup = Some((manifest, report));
+            }
+            "--check-objective-plan" => {
+                i += 1;
+                check_plan = Some(PathBuf::from(
+                    args.get(i)
+                        .context("--check-objective-plan needs a JSON file")?,
+                ));
+            }
             unknown => bail!("unknown argument: {unknown}"),
         }
         i += 1;
     }
+    if demo_lab {
+        anyhow::ensure!(
+            !live
+                && !qualify_vm
+                && !check_vm_preflight
+                && check_plan.is_none()
+                && check_lab.is_none()
+                && check_lab_cleanup.is_none(),
+            "synthetic lab demo cannot start execution"
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lab_controller::synthetic_demo()?)?
+        );
+        return Ok(());
+    }
+    if let Some(file) = check_lab {
+        anyhow::ensure!(
+            !live
+                && !qualify_vm
+                && !check_vm_preflight
+                && check_plan.is_none()
+                && check_lab_cleanup.is_none(),
+            "lab manifest check cannot start execution"
+        );
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)?
+            .take(65537)
+            .read_to_end(&mut bytes)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lab_manifest::check(&bytes)?)?
+        );
+        return Ok(());
+    }
+    if let Some((manifest_path, report_path)) = check_lab_cleanup {
+        anyhow::ensure!(
+            !live
+                && !qualify_vm
+                && !check_vm_preflight
+                && check_plan.is_none()
+                && check_lab.is_none(),
+            "lab cleanup verification is report-only and cannot be combined with execution options"
+        );
+        let manifest = std::fs::read(manifest_path).context("reading lab manifest")?;
+        let report: lab_qualification::Report = serde_json::from_slice(
+            &std::fs::read(report_path).context("reading synthetic qualification report")?,
+        )
+        .context("invalid synthetic qualification report")?;
+        let result = lab_qualification::verify(&manifest, &report)?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        anyhow::ensure!(
+            result.status == lab_qualification::Status::Verified,
+            "lab run quarantined by qualification or cleanup verification"
+        );
+        return Ok(());
+    }
+    if check_vm_preflight {
+        anyhow::ensure!(
+            !live && !qualify_vm && check_plan.is_none() && check_lab.is_none(),
+            "VM preflight is read-only and cannot be combined with execution options"
+        );
+        let lab = root.join("target/vm-qualification");
+        let qualification: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(lab.join("qualification.json"))
+                .context("reading VM qualification report")?,
+        )
+        .context("invalid VM qualification report")?;
+        let task_report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(lab.join("factory-task-report.json"))
+                .context("reading VM factory task report")?,
+        )
+        .context("invalid VM factory task report")?;
+        let (cfg, profile, _) = config::load(&root, &path)?;
+        let expected_manifest =
+            vm_backend::expected_manifest(&root, &path, &cfg.project.profile, &profile)?;
+        let result = vm_backend::preflight_reports(
+            &qualification,
+            &task_report,
+            &std::fs::read(lab.join("vmlinuz")).context("reading pinned VM kernel")?,
+            &std::fs::read(lab.join("initrd.gz")).context("reading pinned VM initrd")?,
+            &std::fs::read(lab.join("result.txt")).context("reading VM result artifact")?,
+            &expected_manifest,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
     let (cfg, profile, contract) = config::load(&root, &path)?;
+    if qualify_vm {
+        if live || check_plan.is_some() || cfg.provider.mode != "mock" {
+            bail!("VM qualification requires mock configuration and cannot enable live execution");
+        }
+        return vm_backend::qualify_task(&root, &path, &cfg.project.profile, &profile);
+    }
+    if let Some(plan) = check_plan {
+        if live {
+            bail!("plan checking cannot enable live execution");
+        }
+        let report = objective_plan::check(
+            &root.join(plan),
+            &root.join(&path),
+            &cfg,
+            &profile,
+            &contract,
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if report["execution_ready"] != true {
+            bail!("objective execution blocked by missing authority and containment capabilities");
+        }
+        return Ok(());
+    }
     if cfg.provider.mode == "codex" {
+        if profile.manifest_required {
+            backend::LegacyCodexBackend.preflight(&["isolated_execution".into()])?;
+            bail!("manifest-required live dispatch is disabled");
+        }
+        if profile.mock_only {
+            bail!("selected profile permits mock execution only; live execution requires independent review");
+        }
         if !live {
             bail!("Live mode requires explicit --live");
         }
@@ -145,7 +450,12 @@ async fn main() -> Result<()> {
     }
     let base = root.join(".factory");
     // Never allow mock tasks to spill into real execution.
-    let state_dir = base.join(&cfg.provider.mode);
+    let mut state_dir = base.join(&cfg.provider.mode);
+    if let Some(namespace) = &cfg.project.state_namespace {
+        state_dir = state_dir.join(namespace);
+    }
+    let new_namespace =
+        cfg.project.state_namespace.is_some() && !state_dir.join("factory.db").exists();
     std::fs::create_dir_all(&state_dir)?;
     // An atomic lock prevents multiple factory instances sharing the same database.
     // If a process crashes, inspect workers then remove the lock manually.
@@ -160,15 +470,21 @@ async fn main() -> Result<()> {
             .apply(&mut budget)
             .context("invalid saved budget settings")?;
     }
-    if cfg.provider.mode == "codex" {
+    if cfg.provider.mode == "codex" || new_namespace {
         db.set_paused(true)?;
     }
     let initial = if cfg.provider.mode == "mock" {
-        Quota::mock(&cfg)
+        match db.setting("mock_quota")? {
+            Some(saved) => serde_json::from_str(&saved).context("invalid saved mock quota")?,
+            None => Quota::mock(&cfg),
+        }
     } else {
         Quota::unknown("Waiting for Codex usage probe")
     };
+    let manifests = manifest::ContextFiles::new(&root, &path, &cfg, &profile, &state_dir)?;
     let app = App {
+        root: root.clone(),
+        config_path: path.clone(),
         cfg: Arc::new(cfg),
         budget: Arc::new(Mutex::new(budget)),
         profile: Arc::new(profile),
@@ -176,10 +492,16 @@ async fn main() -> Result<()> {
         db,
         quota: Arc::new(Mutex::new(initial)),
         state_dir,
+        manifests,
+        sessions: Arc::new(Mutex::new(Default::default())),
         integration_lock: Arc::new(tokio::sync::Mutex::new(())),
         dispatch_lock: Arc::new(Mutex::new(())),
+        wake: Arc::new(tokio::sync::Notify::new()),
     };
-    if app.cfg.provider.mode == "mock" && app.db.list()?.is_empty() {
+    if app.cfg.provider.mode == "mock"
+        && app.cfg.project.state_namespace.is_none()
+        && app.db.list()?.is_empty()
+    {
         seed_demo(&app)?;
     }
     let monitor = app.clone();
@@ -210,6 +532,18 @@ async fn main() -> Result<()> {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
                     include_str!("../../../ui/app.css"),
+                )
+            }),
+        )
+        .route(
+            "/autonomy.js",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    include_str!("../../../ui/autonomy.js"),
                 )
             }),
         )
@@ -274,6 +608,16 @@ async fn main() -> Result<()> {
             }),
         )
         .route("/api/dashboard", get(dashboard))
+        .route("/api/lab/dashboard", get(lab_dashboard))
+        .route(
+            "/api/objectives",
+            get(list_objectives).post(start_objective),
+        )
+        .route("/api/objectives/import-plan", post(import_objective_plan))
+        .route("/api/objectives/{id}/action", post(objective_action))
+        .route("/api/objectives/{id}/amend", post(amend_objective))
+        .route("/api/objectives/{id}/messages", post(objective_message))
+        .route("/api/lesson-metrics", get(lesson_metrics))
         .route("/api/tasks", post(add_task))
         .route("/api/lessons", get(list_lessons).post(create_lesson))
         .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
@@ -312,6 +656,133 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Synthetic lab status for the read-only dashboard. This is intentionally
+/// independent from the approval authority, evidence store, and VM adapter.
+async fn lab_dashboard(State(app): State<App>) -> Json<Value> {
+    Json(lab_dashboard_snapshot(&app))
+}
+
+fn lab_dashboard_snapshot(app: &App) -> Value {
+    let lab = app.root.join("target/vm-qualification");
+    let files = [
+        "qualification.json",
+        "factory-task-report.json",
+        "vmlinuz",
+        "initrd.gz",
+        "result.txt",
+    ];
+    let loaded = files.map(|name| read_lab_file(&lab.join(name)));
+    let missing = loaded.iter().any(|entry| matches!(entry, Ok(None)));
+    let unreadable = loaded.iter().any(Result::is_err);
+
+    let (manifest, evidence, cleanup) = if missing || unreadable {
+        let status = if unreadable {
+            "quarantined"
+        } else {
+            "unavailable"
+        };
+        let summary = if unreadable {
+            "A saved report or pinned artifact could not be read as a regular bounded file."
+        } else {
+            "One or more saved qualification reports or pinned artifacts are missing."
+        };
+        (
+            json!({"status":status,"summary":summary}),
+            json!({"status":status,"summary":summary}),
+            json!({"status":status,"summary":summary}),
+        )
+    } else {
+        let bytes: Vec<Vec<u8>> = loaded
+            .into_iter()
+            .map(|entry| entry.expect("checked above").expect("checked above"))
+            .collect();
+        let reports: Result<(Value, Value)> = (|| {
+            Ok((
+                serde_json::from_slice(&bytes[0])?,
+                serde_json::from_slice(&bytes[1])?,
+            ))
+        })();
+        let validated: Result<(Value, Value)> = reports.and_then(|(qualification, task_report)| {
+            let expected = vm_backend::expected_manifest(
+                &app.root,
+                &app.config_path,
+                &app.cfg.project.profile,
+                &app.profile,
+            )?;
+            let checked = vm_backend::preflight_reports(
+                &qualification,
+                &task_report,
+                &bytes[2],
+                &bytes[3],
+                &bytes[4],
+                &expected,
+            )?;
+            Ok((checked, qualification))
+        });
+        match validated {
+            Ok((checked, qualification)) => {
+                let digest = checked["manifest"].as_str().unwrap_or("unknown");
+                let cleanup_checks = qualification["checks"]["cancelled_launcher_exited"] == true
+                    && qualification["checks"]["deadline_launcher_exited"] == true;
+                let cleanup = if cleanup_checks {
+                    json!({"status":"partial","summary":"Synthetic cancellation and deadline launcher exit checks passed. No owned-resource cleanup report is saved."})
+                } else {
+                    json!({"status":"quarantined","summary":"Required synthetic launcher exit checks are missing or failed."})
+                };
+                (
+                    json!({"status":"checked","id":digest,"summary":"Saved reports bind to the current synthetic fixture and pass read-only preflight."}),
+                    json!({"status":"synthetic","summary":format!("Task evidence is bound to manifest {digest} and the saved result artifact.")}),
+                    cleanup,
+                )
+            }
+            Err(_) => {
+                let status = "quarantined";
+                let summary = "Saved reports or artifacts failed parsing, pin, fixture, or evidence binding checks.";
+                (
+                    json!({"status":status,"summary":summary}),
+                    json!({"status":status,"summary":summary}),
+                    json!({"status":status,"summary":summary}),
+                )
+            }
+        }
+    };
+    json!({
+        "source":"saved synthetic reports",
+        "read_only":true,
+        "dispatch_enabled":false,
+        "manifest":manifest,
+        "approval":{"status":"not granted","summary":"No operator approval is recorded or connected to this dashboard."},
+        "evidence":evidence,
+        "cleanup":cleanup
+    })
+}
+
+fn read_lab_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    const MAX_LAB_REPORT_BYTES: u64 = 2 * 1024 * 1024;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "lab input is not a regular file"
+    );
+    anyhow::ensure!(
+        metadata.len() <= MAX_LAB_REPORT_BYTES,
+        "lab input exceeds size limit"
+    );
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_LAB_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_LAB_REPORT_BYTES,
+        "lab input exceeds size limit"
+    );
+    Ok(Some(bytes))
+}
+
 struct InstanceLock(PathBuf);
 impl InstanceLock {
     fn acquire(path: &Path) -> Result<Self> {
@@ -332,7 +803,54 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
     let quota = app.quota.lock().unwrap().clone();
     let budget = app.budget.lock().unwrap().clone();
     let dispatch = quota::decision(&quota, &budget, quota::now());
+    let quota_wait = app
+        .db
+        .setting("quota_wait")?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?;
     let tasks = app.db.list()?;
+    let task_quota_waits = tasks
+        .iter()
+        .filter(|t| {
+            t.status == "queued"
+                && app.profile.roles.contains(&t.role)
+                && !app.profile.approval_roles.contains(&t.role)
+                && t.dependencies
+                    .iter()
+                    .all(|id| tasks.iter().any(|d| d.id == *id && d.status == "completed"))
+        })
+        .filter_map(|t| {
+            let threshold = if dispatch.limit == 0 {
+                return Some((
+                    t.id,
+                    QuotaWait {
+                        reason: dispatch.reason.clone(),
+                        expected_reset_at: quota::expected_reset(&quota, &budget, quota::now()),
+                    },
+                ));
+            } else if dispatch.priority_only && t.priority < 2 {
+                budget.priority_only_percent
+            } else if dispatch.conservative
+                && config::route(&app.profile, &t.role, t.attempts, false)
+                    .is_some_and(|tier| tier != "luna")
+            {
+                budget.conservation_percent
+            } else {
+                return None;
+            };
+            Some((
+                t.id,
+                QuotaWait {
+                    reason: if dispatch.priority_only && t.priority >= 2 {
+                        "Conservation mode permits only Luna".into()
+                    } else {
+                        dispatch.reason.clone()
+                    },
+                    expected_reset_at: quota::reset_below(&quota, threshold, quota::now()),
+                },
+            ))
+        })
+        .collect();
     let continuable_reviews = tasks
         .iter()
         .filter(|t| can_continue_review(&app.profile, t))
@@ -352,9 +870,14 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
         profile: app.profile.name.clone(),
         mode: app.cfg.provider.mode.clone(),
         roles: app.profile.roles.clone(),
+        approval_roles: app.profile.approval_roles.clone(),
+        routes: app.profile.route.clone(),
+        workflows: app.profile.workflows.clone(),
         paused: app.db.paused()?,
         quota,
         dispatch,
+        quota_wait,
+        task_quota_waits,
         tasks,
         continuable_reviews,
         dispatch_reasons,
@@ -403,7 +926,9 @@ async fn add_task(
     if !app.profile.roles.contains(&task.role) {
         return Err(anyhow::anyhow!("role is not in selected profile").into());
     }
-    Ok(Json(json!({"id":app.db.add(task)?})))
+    let id = app.db.add(task)?;
+    app.wake.notify_one();
+    Ok(Json(json!({"id":id})))
 }
 #[derive(Deserialize)]
 struct VerifyRequest {
@@ -436,8 +961,46 @@ async fn task_verifications(
     } else {
         None
     };
+    app.db.prune_evidence(app.profile.evidence_retention_days)?;
+    let evidence = app.db.evidence_for(id)?;
+    let current = if app.manifests.is_some() {
+        current_manifest(&app, &app.db.list()?)
+            .ok()
+            .flatten()
+            .and_then(|m| m.digest().ok().map(|d| (d, m.project_revision)))
+    } else {
+        None
+    };
+    let coverage: std::collections::BTreeMap<_, _> = [
+        "worker_report",
+        "deterministic_verification",
+        "independent_review",
+    ]
+    .into_iter()
+    .map(|kind| {
+        let status = evidence
+            .iter()
+            .rev()
+            .find(|e| e.kind == kind)
+            .map(|e| {
+                if app.manifests.is_some()
+                    && !current.as_ref().is_some_and(|(digest, revision)| {
+                        e.manifest == *digest && e.revision == *revision
+                    })
+                {
+                    "stale"
+                } else {
+                    e.status.as_str()
+                }
+            })
+            .unwrap_or("missing");
+        (kind, status)
+    })
+    .collect();
     Ok(Json(
-        json!({"runs": app.db.verifications(id)?, "current_fingerprint": fingerprint}),
+        json!({"runs": app.db.verifications(id)?, "current_fingerprint": fingerprint,
+        "structured_evidence": evidence, "evidence_coverage": coverage,
+        "human_authorization": "unverified"}),
     ))
 }
 
@@ -469,7 +1032,17 @@ async fn verify_task(
         "Operator started host verification in disposable checkout",
     )?;
     let started = std::time::Instant::now();
-    let result = provider::run_gates(&app.cfg, &app.profile, &app.db, &task, &sandbox.path()).await;
+    let checkout = sandbox.path();
+    let evidence = checkout.join(".excude-review-tmp/browser-evidence");
+    let result = provider::run_gates_with_evidence(
+        &app.cfg,
+        &app.profile,
+        &app.db,
+        &task,
+        &checkout,
+        Some(&evidence),
+    )
+    .await;
     let unchanged = workspace::source_fingerprint(&worktree, &base).await? == fingerprint;
     let copy_valid = sandbox.verify().await;
     let (status, report) = match (result, unchanged, copy_valid) {
@@ -525,8 +1098,9 @@ async fn post_message(
         return Err(anyhow::anyhow!("invalid message kind").into());
     }
     app.db
-        .add_message(id, "human", &message.kind, &message.body)?;
-    app.db.event(Some(id), "Human posted a task message")?;
+        .add_message(id, "local_api_unverified", &message.kind, &message.body)?;
+    app.db
+        .event(Some(id), "Unverified local API posted a task message")?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -625,6 +1199,20 @@ struct Action {
     action: String,
     feedback: Option<String>,
 }
+fn staged_identity(
+    app: &App,
+    staged: &workspace::StagedIntegration,
+    task: &Task,
+) -> Result<String> {
+    Ok(manifest::digest(&serde_json::to_vec(&(
+        staged.identity()?,
+        task.id,
+        &task.role,
+        &app.profile.gates,
+        &app.profile.required_verification_roles,
+        app.cfg.provider.timeout_secs,
+    ))?))
+}
 async fn task_action(
     State(app): State<App>,
     AxumPath(id): AxumPath<i64>,
@@ -632,29 +1220,156 @@ async fn task_action(
     Json(action): Json<Action>,
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
+    if app.db.objective_for_task(id)?.is_some() {
+        return Err(anyhow::anyhow!(
+            "objective-managed tasks cannot be advanced through task actions"
+        )
+        .into());
+    }
     let _integration = app.integration_lock.try_lock().map_err(|_| {
         anyhow::anyhow!("another integration is in progress; try again after it finishes")
     })?;
     match action.action.as_str() {
         "approve" => {
             let task = app.db.get(id)?;
+            if app.manifests.is_some() {
+                let tasks = app.db.list()?;
+                let manifest = current_manifest(&app, &tasks)?.context("manifest required")?;
+                let digest = manifest.digest()?;
+                let checkpoint = app.profile.approval_roles.contains(&task.role);
+                let decision = if checkpoint {
+                    action
+                        .feedback
+                        .as_deref()
+                        .context("checkpoint requires a decision")?
+                } else {
+                    "Workflow review accepted via local API"
+                };
+                if checkpoint {
+                    app.db.bind_run(id, &manifest)?;
+                }
+                app.db.approve_bound(id, &digest, checkpoint, decision)?;
+                return Ok(Json(json!({"ok":true,"authority":"local_api_unverified"})));
+            }
+            if app.profile.approval_roles.contains(&task.role) {
+                let decision = action
+                    .feedback
+                    .as_deref()
+                    .context("checkpoint requires a decision")?;
+                app.db.approve_checkpoint(id, decision)?;
+                return Ok(Json(json!({"ok":true})));
+            }
             if task.status != "review" {
                 return Err(anyhow::anyhow!("task is not awaiting review").into());
             }
             if app.cfg.provider.mode == "codex" {
                 let repo = &app.cfg.project.repo;
-                workspace::integrate(repo, &app.state_dir, &task, &app.db).await?;
-                app.db
-                    .event(Some(id), "Approval: verifying integrated checkout")?;
-                provider::run_gates(&app.cfg, &app.profile, &app.db, &task, repo).await
-                    .context("integrated verification failed; main may already contain the merge and the task worktree is retained")?;
-                workspace::remove_integrated(repo, &task).await?;
+                app.db.record_verification(
+                    id,
+                    "pending",
+                    "staged_pending",
+                    "Staged verification requested",
+                )?;
+                let staged = match workspace::StagedIntegration::create(
+                    repo,
+                    &app.state_dir,
+                    &task,
+                    &app.db,
+                )
+                .await
+                {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        let status = if error.downcast_ref::<workspace::MergeConflict>().is_some() {
+                            "staged_conflict"
+                        } else {
+                            "staged_failed"
+                        };
+                        app.db
+                            .record_verification(id, "unavailable", status, &detail)?;
+                        return Err(anyhow::anyhow!("{detail}").into());
+                    }
+                };
+                let checkout = staged.path();
+                let evidence = checkout.join(".excude-review-tmp/browser-evidence");
                 app.db.event(
                     Some(id),
-                    "Approval: integrated checkout verified and task worktree removed",
+                    "Verifying staged integration before modifying main",
                 )?;
+                let result = provider::run_gates_with_evidence(
+                    &app.cfg,
+                    &app.profile,
+                    &app.db,
+                    &task,
+                    &checkout,
+                    Some(&evidence),
+                )
+                .await;
+                let identity = staged_identity(&app, &staged, &task)?;
+                let verified = result.and_then(|gates| {
+                    if gates.is_empty() {
+                        bail!("no integration gates ran");
+                    }
+                    Ok(gates)
+                });
+                if let Err(error) = staged.validate(repo, &task).await {
+                    app.db.record_verification(
+                        id,
+                        &identity,
+                        "staged_failed",
+                        &format!("{error:#}"),
+                    )?;
+                    return Err(error.into());
+                }
+                match verified {
+                    Ok(gates) => app.db.record_verification(
+                        id,
+                        &identity,
+                        "staged_verified",
+                        &format!("Staged gates passed: {}", gates.join(", ")),
+                    )?,
+                    Err(error) => {
+                        app.db.record_verification(
+                            id,
+                            &identity,
+                            "staged_failed",
+                            &format!("{error:#}"),
+                        )?;
+                        return Err(
+                            anyhow::anyhow!("staged verification failed; main unchanged").into(),
+                        );
+                    }
+                }
+                return Ok(Json(json!({"ok":true,"integration_ready":true})));
             }
             app.db.action(id, &["review"], "completed")?;
+        }
+        "integrate_verified" => {
+            if app.cfg.provider.mode != "codex" || app.manifests.is_some() {
+                return Err(anyhow::anyhow!("integration is unavailable for this backend").into());
+            }
+            let task = app.db.get(id)?;
+            if task.status != "review" {
+                return Err(anyhow::anyhow!("task is not awaiting review").into());
+            }
+            let repo = &app.cfg.project.repo;
+            let staged =
+                workspace::StagedIntegration::create(repo, &app.state_dir, &task, &app.db).await?;
+            if !app
+                .db
+                .staged_verified(id, &staged_identity(&app, &staged, &task)?)?
+            {
+                return Err(anyhow::anyhow!(
+                    "current staged tree has no successful verification; verify again"
+                )
+                .into());
+            }
+            staged.apply(repo, &app.state_dir, &task, &app.db).await?;
+            workspace::remove_integrated(repo, &task).await?;
+            app.db.action(id, &["review"], "completed")?;
+            app.db
+                .event(Some(id), "Integration requested via unverified local API")?;
         }
         "dispatch" => dispatch_manual(&app, id)?,
         "continue_review" => {
@@ -679,15 +1394,66 @@ async fn task_action(
                     return Err(anyhow::anyhow!("feedback exceeds 4000 bytes").into());
                 }
             }
-            app.db.request_rework(id, action.feedback.as_deref())?;
+            let task = app.db.get(id)?;
+            let conflict = app.cfg.provider.mode == "codex"
+                && task.status == "review"
+                && app
+                    .db
+                    .verifications(id)?
+                    .iter()
+                    .find(|v| v.status.starts_with("staged_"))
+                    .is_some_and(|v| {
+                        v.status == "staged_conflict"
+                            || (v.status == "staged_failed"
+                                && (v.report.contains("CONFLICT")
+                                    || v.report.contains("unresolved conflict markers")))
+                    });
+            if conflict {
+                let instructions = workspace::prepare_conflict_resolution(
+                    &app.cfg.project.repo,
+                    &app.state_dir,
+                    &task,
+                    &app.db,
+                )
+                .await?;
+                let feedback = format!(
+                    "{}\nOperator feedback: {}",
+                    instructions,
+                    action
+                        .feedback
+                        .as_deref()
+                        .unwrap_or("Resolve the integration conflicts.")
+                );
+                app.db.request_rework(id, Some(&feedback))?;
+                app.db.record_verification(
+                    id,
+                    "pending",
+                    "staged_rework",
+                    "Conflict resolution queued for the agent",
+                )?;
+            } else {
+                app.db.request_rework(id, action.feedback.as_deref())?;
+            }
         }
-        "cancel" => app.db.action(
-            id,
-            &["queued", "blocked", "review", "failed", "interrupted"],
-            "cancelled",
-        )?,
+        "cancel" => {
+            let task = app.db.get(id)?;
+            if task.status == "running" {
+                let sessions = app.sessions.lock().unwrap();
+                let sender = sessions
+                    .get(&id)
+                    .context("running backend does not support cancellation")?;
+                sender.send(true).context("session already stopped")?;
+            } else {
+                app.db.action(
+                    id,
+                    &["queued", "blocked", "review", "failed", "interrupted"],
+                    "cancelled",
+                )?;
+            }
+        }
         _ => return Err(anyhow::anyhow!("unsupported action").into()),
     }
+    app.wake.notify_one();
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -701,6 +1467,7 @@ async fn control(
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
     app.db.set_paused(c.paused)?;
+    app.wake.notify_one();
     Ok(Json(json!({"ok":true})))
 }
 
@@ -717,6 +1484,7 @@ async fn update_budget(
     app.db
         .set_setting("budget_controls", Some(&serde_json::to_string(&controls)?))?;
     *budget = updated;
+    app.wake.notify_one();
     app.db
         .event(None, "Operator updated dispatch budget settings")?;
     Ok(Json(json!({"ok":true})))
@@ -727,6 +1495,7 @@ async fn reset_budget(State(app): State<App>, headers: HeaderMap) -> ApiResult<J
     let mut budget = app.budget.lock().unwrap();
     app.db.set_setting("budget_controls", None)?;
     *budget = app.cfg.budget.clone();
+    app.wake.notify_one();
     app.db.event(
         None,
         "Operator restored configured dispatch budget settings",
@@ -751,7 +1520,10 @@ async fn mock_quota(
         w.remaining = m.remaining;
     }
     q.observed_at = quota::now();
+    app.db
+        .set_setting("mock_quota", Some(&serde_json::to_string(&*q)?))?;
     drop(q);
+    app.wake.notify_one();
     app.db
         .event(None, &format!("Mock quota set to {}%", m.remaining))?;
     Ok(Json(json!({"ok":true})))
@@ -759,7 +1531,25 @@ async fn mock_quota(
 async fn monitor_quota(app: App) {
     loop {
         if app.cfg.provider.mode == "mock" {
-            app.quota.lock().unwrap().observed_at = quota::now();
+            let mut q = app.quota.lock().unwrap();
+            let time = quota::now();
+            let mut reset = false;
+            for w in &mut q.windows {
+                if w.reset_at.is_some_and(|t| t <= time) {
+                    w.remaining = 100;
+                    w.reset_at = w.minutes.and_then(|m| time.checked_add(m * 60));
+                    reset = true;
+                }
+            }
+            q.observed_at = time;
+            if reset {
+                if let Err(e) = app.db.set_setting(
+                    "mock_quota",
+                    Some(&serde_json::to_string(&*q).unwrap_or_default()),
+                ) {
+                    tracing::warn!("Persisting mock quota: {e:#}");
+                }
+            }
         } else {
             let q = match quota::probe(&app.cfg.provider.codex_binary).await {
                 Ok(q) => q,
@@ -770,7 +1560,23 @@ async fn monitor_quota(app: App) {
             }
             *app.quota.lock().unwrap() = q;
         }
-        sleep(Duration::from_secs(app.cfg.budget.monitor_interval_secs)).await;
+        app.wake.notify_one();
+        let time = quota::now();
+        let next_reset = app
+            .quota
+            .lock()
+            .unwrap()
+            .windows
+            .iter()
+            .filter_map(|w| w.reset_at)
+            .filter(|t| *t > time)
+            .min();
+        let delay = next_reset
+            .map(|t| t - time)
+            .unwrap_or(u64::MAX)
+            .min(app.cfg.budget.monitor_interval_secs)
+            .max(1);
+        sleep(Duration::from_secs(delay)).await;
     }
 }
 async fn schedule(app: App) {
@@ -779,7 +1585,22 @@ async fn schedule(app: App) {
         if let Err(e) = dispatch_once(&app) {
             tracing::warn!("scheduler: {e:#}");
         }
-        sleep(Duration::from_secs(1)).await;
+        let quota = app.quota.lock().unwrap().clone();
+        let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
+        let waiting = policy.conservative;
+        if waiting {
+            // Monitor and operator changes wake the scheduler; the timeout also
+            // retries after a missed notification or a persistence error.
+            tokio::select! {
+                _ = app.wake.notified() => {},
+                _ = sleep(Duration::from_secs(app.cfg.budget.monitor_interval_secs)) => {},
+            }
+        } else {
+            tokio::select! {
+                _ = app.wake.notified() => {},
+                _ = sleep(Duration::from_secs(1)) => {},
+            }
+        }
     }
 }
 fn eligible_model<'a>(
@@ -788,6 +1609,12 @@ fn eligible_model<'a>(
     tasks: &[Task],
     policy: &Decision,
 ) -> Result<&'a str> {
+    if !app.profile.roles.contains(&task.role) {
+        bail!("task role is not in the active profile");
+    }
+    if app.profile.approval_roles.contains(&task.role) {
+        bail!("approval checkpoint requires an explicit human decision");
+    }
     if task.status != "queued" {
         bail!("task is not queued");
     }
@@ -814,6 +1641,10 @@ fn eligible_model<'a>(
     }
     let tier = config::route(&app.profile, &task.role, task.attempts, false)
         .context("model attempts exhausted; request rework after inspection")?;
+    if app.db.objective_for_task(task.id)?.is_some() {
+        autonomy_available(app)?;
+        app.db.objective_dispatch(task.id, Some(tier))?;
+    }
     if policy.conservative && tier != "luna" {
         let remaining = app
             .quota
@@ -833,18 +1664,155 @@ fn eligible_model<'a>(
     Ok(app.cfg.provider.model(tier))
 }
 
-fn spawn_claimed(app: &App, task: Task, model: String) {
-    let worker = app.clone();
-    tokio::spawn(async move {
-        let id = task.id;
-        if let Err(e) = run_task(worker.clone(), task, model).await {
-            let _ = worker
-                .db
-                .finish(id, "interrupted", &format!("Worker error: {e:#}"), true);
+fn current_manifest(app: &App, tasks: &[Task]) -> Result<Option<manifest::Manifest>> {
+    let Some(context) = &app.manifests else {
+        return Ok(None);
+    };
+    let result = context.capture(&app.profile, tasks);
+    match result {
+        Ok(manifest) => {
+            app.db.invalidate_decisions(Some(&manifest.digest()?))?;
+            Ok(Some(manifest))
         }
-    });
+        Err(error) => {
+            app.db.invalidate_decisions(None)?;
+            Err(error)
+        }
+    }
 }
-
+fn validate_dispatch(app: &App, task: &Task, manifest: Option<&manifest::Manifest>) -> Result<()> {
+    if let Some(manifest) = manifest {
+        if app.cfg.provider.mode != "mock" {
+            bail!("manifest execution requires synthetic backend");
+        }
+        backend::SyntheticBackend.preflight(&app.profile.required_capabilities)?;
+        let digest = manifest.digest()?;
+        for dep in &task.dependencies {
+            if !app.db.approved_for(*dep, &digest)? {
+                bail!("dependency approval is stale or missing");
+            }
+        }
+    }
+    Ok(())
+}
+fn spawn_claimed(app: &App, task: Task, model: String, manifest: Option<manifest::Manifest>) {
+    let worker = app.clone();
+    if let Some(manifest) = manifest {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        app.sessions.lock().unwrap().insert(task.id, sender);
+        tokio::spawn(async move {
+            let id = task.id;
+            let result = run_synthetic(&worker, &task, manifest, receiver).await;
+            worker.sessions.lock().unwrap().remove(&id);
+            if let Err(error) = result {
+                let _ = worker.db.finish(
+                    id,
+                    "blocked",
+                    &format!("Synthetic session failed: {error:#}"),
+                    true,
+                );
+            }
+            worker.wake.notify_one();
+        });
+    } else {
+        tokio::spawn(async move {
+            let id = task.id;
+            if let Err(e) = run_task(worker.clone(), task, model).await {
+                let _ = worker
+                    .db
+                    .finish(id, "interrupted", &format!("Worker error: {e:#}"), true);
+            }
+            worker.wake.notify_one();
+        });
+    }
+}
+async fn run_synthetic(
+    app: &App,
+    task: &Task,
+    manifest: manifest::Manifest,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let digest = manifest.digest()?;
+    let backend = backend::SyntheticBackend;
+    backend.preflight(&app.profile.required_capabilities)?;
+    let mut session = backend.create(task.id, &digest, &manifest.project_revision)?;
+    backend.execute(&mut session)?;
+    tokio::select! {
+        _ = cancel.changed() => { backend.cancel(&mut session)?; }
+        _ = sleep(Duration::from_millis(app.cfg.mock.task_duration_ms)) => { backend.complete(&mut session)?; }
+    }
+    let tasks = app.db.list()?;
+    let current = current_manifest(app, &tasks)?;
+    if current.as_ref().map(|m| m.digest()).transpose()?.as_deref() != Some(&digest) {
+        bail!("inputs changed during synthetic execution");
+    }
+    for event in &session.events {
+        app.db.event_with_detail(task.id, "Synthetic session event", &serde_json::to_string(
+            &json!({"version":1,"task_id":task.id,"manifest":digest,"revision":manifest.project_revision,
+                "sequence":event.sequence,"kind":event.kind,"simulated":true}))?)?;
+    }
+    let snapshot = boundary::Snapshot::from_entries(vec![(
+        "manifest.json".into(),
+        boundary::EntryKind::Generated,
+        serde_json::to_vec(&manifest)?,
+    )])?;
+    let binding = boundary::ExecutionBinding {
+        objective: None,
+        task: task.id,
+        execution: format!("synthetic:{}:{}", task.id, task.attempts + 1),
+        manifest: digest.clone(),
+        revision: manifest.project_revision.clone(),
+        // This is a declared-input digest, not a full working-tree snapshot.
+        artifact: format!("synthetic-manifest:{}", snapshot.digest()),
+        policy: manifest.verification_policy_digest.clone(),
+    };
+    let mut ledger = boundary::SyntheticLedger::default();
+    let mut record = |evidence| -> Result<()> {
+        let receipt = ledger.issue(&binding, evidence)?;
+        let verified = ledger.consume(&binding, &receipt, false)?;
+        app.db
+            .bind_synthetic_evidence(&verified, &binding, app.profile.evidence_retention_days)?;
+        Ok(())
+    };
+    for evidence in backend.evidence(&session)? {
+        record(evidence)?;
+    }
+    let status = backend.status(&session);
+    if status == "cancelled" {
+        app.db
+            .finish(task.id, "cancelled", "Synthetic session cancelled", false)?;
+    } else if backend.exit_status(&session) == Some(0) {
+        for (kind, source, result) in [
+            (
+                "deterministic_verification",
+                "factory-manifest-preflight",
+                "passed",
+            ),
+            ("independent_review", "none", "missing"),
+        ] {
+            record(backend::Evidence {
+                version: 1,
+                task_id: task.id,
+                manifest: digest.clone(),
+                revision: manifest.project_revision.clone(),
+                kind: kind.into(),
+                source: source.into(),
+                status: result.into(),
+                simulated: true,
+                detail: "Synthetic contract check only; no runtime containment tested".into(),
+            })?;
+        }
+        app.db.finish(
+            task.id,
+            "review",
+            "Synthetic result; workflow review required",
+            false,
+        )?;
+    } else {
+        bail!("unexpected synthetic exit");
+    }
+    Ok(())
+}
 fn dispatch_manual(app: &App, id: i64) -> Result<()> {
     // Serialize capacity checks and claims with the scheduler.
     let _guard = app.dispatch_lock.lock().unwrap();
@@ -856,30 +1824,84 @@ fn dispatch_manual(app: &App, id: i64) -> Result<()> {
     let quota = app.quota.lock().unwrap().clone();
     let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
     let model = eligible_model(app, task, &tasks, &policy)?.to_owned();
+    let manifest = current_manifest(app, &tasks)?;
+    validate_dispatch(app, task, manifest.as_ref())?;
     if !app.db.claim_manual(id, &model)? {
         bail!("task state changed; refresh and try again");
     }
-    spawn_claimed(app, task.clone(), model);
+    if let Some(m) = &manifest {
+        if let Err(error) = app.db.bind_run(id, m) {
+            app.db
+                .finish(id, "blocked", "Could not bind manifest", true)?;
+            return Err(error);
+        }
+    }
+    spawn_claimed(app, task.clone(), model, manifest);
     Ok(())
 }
 
 fn dispatch_once(app: &App) -> Result<()> {
     let _guard = app.dispatch_lock.lock().unwrap();
-    if app.db.paused()? {
-        return Ok(());
+    if app.cfg.provider.mode == "mock" && app.manifests.is_none() {
+        app.db.expire_objectives()?;
     }
     let quota = app.quota.lock().unwrap().clone();
-    let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
+    let budget = app.budget.lock().unwrap().clone();
+    let time = quota::now();
+    let policy = quota::decision(&quota, &budget, time);
+    let saved = app.db.setting("quota_wait")?;
+    // Preserve the last estimate while the initial live probe is pending.
+    if quota.error.as_deref() != Some("Waiting for Codex usage probe") || saved.is_none() {
+        let wait = (policy.limit == 0).then(|| QuotaWait {
+            reason: policy.reason.clone(),
+            expected_reset_at: quota::expected_reset(&quota, &budget, time),
+        });
+        let next = wait.as_ref().map(serde_json::to_string).transpose()?;
+        if saved != next {
+            app.db.set_setting("quota_wait", next.as_deref())?;
+            app.db.event(
+                None,
+                if wait.is_some() {
+                    "Dispatcher waiting for quota"
+                } else {
+                    "Quota available; dispatcher can resume"
+                },
+            )?;
+        }
+    }
+    if app.db.paused()? || policy.limit == 0 {
+        return Ok(());
+    }
     let mut tasks = app.db.list()?;
+    if !tasks.iter().any(|t| {
+        t.status == "queued"
+            && !app.profile.approval_roles.contains(&t.role)
+            && t.dependencies
+                .iter()
+                .all(|id| tasks.iter().any(|d| d.id == *id && d.status == "completed"))
+    }) {
+        return Ok(());
+    }
+    let manifest = current_manifest(app, &tasks)?;
     for index in 0..tasks.len() {
         let task = &tasks[index];
         let Ok(model) = eligible_model(app, task, &tasks, &policy).map(str::to_owned) else {
             continue;
         };
+        if validate_dispatch(app, task, manifest.as_ref()).is_err() {
+            continue;
+        }
         if !app.db.claim(task.id, &model)? {
             continue;
         }
-        spawn_claimed(app, task.clone(), model);
+        if let Some(m) = &manifest {
+            if let Err(error) = app.db.bind_run(task.id, m) {
+                app.db
+                    .finish(task.id, "blocked", "Could not bind manifest", true)?;
+                return Err(error);
+            }
+        }
+        spawn_claimed(app, task.clone(), model, manifest.clone());
         tasks[index].status = "running".into();
     }
     Ok(())
@@ -894,6 +1916,9 @@ fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
 }
 
 async fn run_task(app: App, task: Task, model: String) -> Result<()> {
+    if app.db.objective_for_task(task.id)?.is_some() && app.cfg.provider.mode != "mock" {
+        bail!("live objective execution requires a qualified execution boundary");
+    }
     app.db.event(
         Some(task.id),
         &format!("Workflow attempt {} started", task.attempts + 1),
@@ -927,6 +1952,17 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
         documents: documents.as_deref(),
     })
     .await;
+    if app.db.objective_for_task(task.id)?.is_some() {
+        autonomy_available(&app)?;
+        return match result {
+            provider::Outcome::Review(_) => app.db.finish_mock_objective(task.id),
+            _ => {
+                app.db
+                    .finish(task.id, "blocked", "Mock objective execution failed", false)?;
+                Ok(())
+            }
+        };
+    }
     if let (Some(dir), Some(_)) = (documents.as_deref(), worktree.as_deref()) {
         let (label, report) = match &result {
             provider::Outcome::Review(s) => ("Ready for human review", s),
@@ -980,6 +2016,7 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
             if app.cfg.provider.mode == "codex" {
                 *app.quota.lock().unwrap() =
                     Quota::unknown("Worker interrupted; waiting for refreshed quota");
+                app.wake.notify_one();
             }
             app.db.finish(task.id, "interrupted", &msg, true)?;
         }
@@ -1086,5 +2123,80 @@ mod workspace_metadata_tests {
         assert_eq!(refreshed.worktree.as_deref(), Some("/tmp/task"));
         assert_eq!(refreshed.branch.as_deref(), Some("factory/task-1"));
         assert_eq!(refreshed.attempts, 0);
+    }
+}
+
+#[cfg(test)]
+mod lab_dashboard_tests {
+    use super::*;
+
+    fn test_app(root: PathBuf) -> App {
+        let source_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (cfg, profile, contract) =
+            config::load(&source_root, Path::new("config/factory.toml")).unwrap();
+        let budget = cfg.budget.clone();
+        App {
+            root,
+            config_path: PathBuf::from("config/factory.toml"),
+            cfg: Arc::new(cfg),
+            budget: Arc::new(Mutex::new(budget)),
+            profile: Arc::new(profile),
+            contract: Arc::new(contract),
+            db: Db::open(Path::new(":memory:")).unwrap(),
+            quota: Arc::new(Mutex::new(Quota::unknown("test"))),
+            state_dir: PathBuf::new(),
+            manifests: None,
+            sessions: Arc::new(Mutex::new(Default::default())),
+            integration_lock: Arc::new(tokio::sync::Mutex::new(())),
+            dispatch_lock: Arc::new(Mutex::new(())),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "lab-dashboard-{name}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn missing_lab_reports_are_unavailable_and_dispatch_stays_disabled() {
+        let root = temp_root("missing");
+        let app = test_app(root.clone());
+        let status = lab_dashboard_snapshot(&app);
+        assert_eq!(status["source"], "saved synthetic reports");
+        assert_eq!(status["read_only"], true);
+        assert_eq!(status["dispatch_enabled"], false);
+        assert_eq!(status["manifest"]["status"], "unavailable");
+        assert_eq!(status["evidence"]["status"], "unavailable");
+        assert_eq!(status["approval"]["status"], "not granted");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_saved_reports_are_quarantined_without_enabling_dispatch() {
+        let root = temp_root("invalid");
+        let lab = root.join("target/vm-qualification");
+        std::fs::create_dir_all(&lab).unwrap();
+        for name in [
+            "qualification.json",
+            "factory-task-report.json",
+            "vmlinuz",
+            "initrd.gz",
+            "result.txt",
+        ] {
+            std::fs::write(lab.join(name), b"{}").unwrap();
+        }
+        let status = lab_dashboard_snapshot(&test_app(root.clone()));
+        assert_eq!(status["manifest"]["status"], "quarantined");
+        assert_eq!(status["evidence"]["status"], "quarantined");
+        assert_eq!(status["cleanup"]["status"], "quarantined");
+        assert_eq!(status["dispatch_enabled"], false);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

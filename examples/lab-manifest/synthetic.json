@@ -1,0 +1,55 @@
+{
+  "schema": "runwrit.lab-manifest/v1",
+  "manifest_id": "example",
+  "revision": 1,
+  "run_id": "example-1",
+  "fixture": "vm.scalar@1",
+  "case_ids": [
+    "scalar"
+  ],
+  "target": {
+    "allocation": "synthetic-lab",
+    "account": "synthetic",
+    "os": "example",
+    "kernel": "example",
+    "arch": "arm64",
+    "mode": "networkless",
+    "controller": "example"
+  },
+  "artifacts": [
+    {
+      "role": "launcher",
+      "identity": "example-only",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "entrypoint": {
+    "executable": "launcher",
+    "args": [],
+    "cwd": "lab",
+    "environment": []
+  },
+  "ceiling": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "requested_scope": [
+    "scalar"
+  ],
+  "policy_epoch": 1,
+  "endpoints": [],
+  "limits": {
+    "wall_seconds": 30,
+    "stop_seconds": 5,
+    "workers": 1,
+    "processes": 8,
+    "vcpus": 2,
+    "memory_mib": 512,
+    "stage_mib": 16,
+    "output_bytes": 65536,
+    "evidence_bytes": 262144,
+    "retention_days": 14
+  },
+  "witnesses": [
+    "host scalar"
+  ],
+  "cleanup": "lab only",
+  "authorization_ref": "pending"
+}

@@ -22,6 +22,9 @@ pub struct Project {
     pub name: String,
     pub repo: PathBuf,
     pub profile: PathBuf,
+    /// Optional isolated state directory for a project.
+    pub state_namespace: Option<String>,
+    pub manifest_graph: Option<PathBuf>,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Provider {
@@ -115,8 +118,48 @@ pub struct Profile {
     pub preparation_roles: Vec<String>,
     #[serde(default)]
     pub route: BTreeMap<String, String>,
+    /// Profiles without a reviewed live execution boundary may only use mocks.
+    #[serde(default)]
+    pub mock_only: bool,
+    #[serde(default)]
+    pub manifest_required: bool,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    #[serde(default = "default_evidence_retention")]
+    pub evidence_retention_days: u32,
+    pub guard_repository: Option<PathBuf>,
+    pub verification_policy_version: Option<String>,
+    /// Roles that require at least one unconditional operator-configured gate.
+    #[serde(default)]
+    pub required_verification_roles: Vec<String>,
+    #[serde(default)]
+    pub read_only_roles: Vec<String>,
+    /// Roles reserved for explicit operator decisions. Workers never run them.
+    #[serde(default)]
+    pub approval_roles: Vec<String>,
+    /// Reviewed workflow names to apply to each role.
+    #[serde(default)]
+    pub workflows: BTreeMap<String, Vec<String>>,
+    /// Operator-reviewed local guidance files. These are read as text only.
+    #[serde(default)]
+    pub workflow_sources: BTreeMap<String, PathBuf>,
+    #[serde(skip)]
+    pub workflow_text: BTreeMap<String, String>,
 }
-#[derive(Clone, Debug, Deserialize)]
+fn default_evidence_retention() -> u32 {
+    7
+}
+
+impl Profile {
+    pub fn verification_available(&self, role: &str) -> bool {
+        !self.required_verification_roles.iter().any(|r| r == role)
+            || self.gates.iter().any(|g| {
+                g.when_exists.is_none() && (g.roles.is_empty() || g.roles.iter().any(|r| r == role))
+            })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Gate {
     pub name: String,
     #[serde(default)]
@@ -132,12 +175,46 @@ pub struct Gate {
 pub fn load(root: &Path, path: &Path) -> Result<(Config, Profile, String)> {
     let mut cfg: Config = toml::from_str(&std::fs::read_to_string(root.join(path))?)
         .context("invalid factory configuration")?;
+    if cfg.project.state_namespace.as_ref().is_some_and(|name| {
+        name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    }) {
+        bail!("invalid state namespace");
+    }
     cfg.project.repo = root.join(&cfg.project.repo);
     cfg.project.profile = root.join(&cfg.project.profile);
     let mut profile: Profile = toml::from_str(&std::fs::read_to_string(&cfg.project.profile)?)
         .context("invalid profile")?;
     profile.contract = root.join(&profile.contract);
     let contract = std::fs::read_to_string(&profile.contract)?;
+    for (name, path) in &profile.workflow_sources {
+        if !matches!(
+            name.as_str(),
+            "research" | "align" | "implement" | "testing" | "verify" | "security" | "stride"
+        ) {
+            bail!("unknown workflow source {name}");
+        }
+        let source = root.join(path);
+        if std::fs::metadata(&source)?.len() > 65536 {
+            bail!("workflow source too large: {name}");
+        }
+        profile.workflow_text.insert(
+            name.clone(),
+            std::fs::read_to_string(&source)
+                .with_context(|| format!("cannot read workflow source {name}"))?,
+        );
+    }
+    if profile
+        .workflows
+        .values()
+        .flatten()
+        .any(|name| !profile.workflow_text.contains_key(name))
+    {
+        bail!("workflow guidance is missing");
+    }
     let b = &cfg.budget;
     if !matches!(cfg.provider.mode.as_str(), "mock" | "codex") {
         bail!("provider mode must be mock or codex");
@@ -157,8 +234,33 @@ pub fn load(root: &Path, path: &Path) -> Result<(Config, Profile, String)> {
     {
         bail!("invalid quota configuration");
     }
+    if !(1..=365).contains(&profile.evidence_retention_days) {
+        bail!("evidence retention must be 1 to 365 days");
+    }
     if profile.review_rounds > 3 {
         bail!("review_rounds must be between 0 and 3");
+    }
+    if profile
+        .approval_roles
+        .iter()
+        .any(|r| !profile.roles.contains(r))
+        || profile.workflows.iter().any(|(r, steps)| {
+            !profile.roles.contains(r)
+                || steps.iter().any(|s| {
+                    !matches!(
+                        s.as_str(),
+                        "research"
+                            | "align"
+                            | "implement"
+                            | "testing"
+                            | "verify"
+                            | "security"
+                            | "stride"
+                    )
+                })
+        })
+    {
+        bail!("invalid approval role or workflow");
     }
     if profile.roles.is_empty()
         || profile
@@ -195,6 +297,36 @@ pub fn route(
 mod tests {
     use super::*;
     #[test]
+    fn legacy_profiles_keep_compatible_defaults() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["game", "web", "native"] {
+            let text = std::fs::read_to_string(root.join(format!("profiles/{name}/profile.toml")))
+                .unwrap();
+            let profile: Profile = toml::from_str(&text).unwrap();
+            assert!(!profile.mock_only && !profile.manifest_required);
+            assert!(profile.required_capabilities.is_empty());
+            assert!(profile.verification_available("qa"));
+        }
+    }
+    #[test]
+    fn mandatory_verification_rejects_missing_and_conditional_gates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (_, mut profile, _) = load(&root, Path::new("config/factory.toml")).unwrap();
+        profile.required_verification_roles = vec!["qa".into()];
+        assert!(!profile.verification_available("qa"));
+        profile.gates.push(Gate {
+            name: "conditional".into(),
+            roles: vec!["qa".into()],
+            program: "test".into(),
+            args: vec![],
+            when_exists: Some("file".into()),
+        });
+        assert!(!profile.verification_available("qa"));
+        profile.gates[0].when_exists = None;
+        assert!(profile.verification_available("qa"));
+        assert!(profile.verification_available("native"));
+    }
+    #[test]
     fn escalation_is_bounded() {
         let p = Profile {
             name: "Game".into(),
@@ -204,6 +336,18 @@ mod tests {
             review_rounds: 0,
             preparation_roles: vec![],
             route: BTreeMap::from([("planner".into(), "sol".into())]),
+            mock_only: false,
+            manifest_required: false,
+            required_capabilities: vec![],
+            evidence_retention_days: 7,
+            guard_repository: None,
+            verification_policy_version: None,
+            required_verification_roles: vec![],
+            read_only_roles: vec![],
+            approval_roles: vec![],
+            workflows: BTreeMap::new(),
+            workflow_sources: BTreeMap::new(),
+            workflow_text: BTreeMap::new(),
         };
         assert_eq!(
             (0..6)

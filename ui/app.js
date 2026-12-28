@@ -8,7 +8,11 @@ const defaultBudget = {max_concurrent_agents:4,conservation_percent:40,priority_
 const mock = { messages:[], lessons:[], project:"Example project",profile:"Native application",mode:"mock",roles,paused:false,max_workers:4,reserve_percent:10,
   budget_settings:{...defaultBudget},budget_overridden:false,
   quota:{source:"mock",windows:[{label:"5-hour allowance",remaining:68,reset_at:Date.now()/1000+9000},{label:"Weekly allowance",remaining:42,reset_at:Date.now()/1000+274000}]},
-  tasks:[],events:[] };
+  tasks:[],events:[],lab:{source:"synthetic",read_only:true,dispatch_enabled:false,
+    manifest:{status:"checked",id:"demo-manifest-001",summary:"Saved synthetic reports bind to the current fixture and pass read-only preflight"},
+    approval:{status:"not granted",summary:"No operator approval is recorded"},
+    evidence:{status:"synthetic",summary:"Synthetic stop evidence only; no VM or process was started"},
+    cleanup:{status:"partial",summary:"Synthetic launcher exit checks passed. No owned-resource cleanup report is saved."}} };
 const sample = [
   ["Define application contracts","architect",3,[],"review"],
   ["Implement data validation","native",2,[1],"queued"],
@@ -30,6 +34,7 @@ function demoDecision(){
 }
 function finishMock(t){t.status="review";t.summary="Simulated result only. No Codex request or files changed.";event(t.id,"Workflow stage builder completed");event(t.id,"Mock worker finished; awaiting review");}
 if(preview)setInterval(()=>{
+  mock.quota.windows.forEach(w=>{if(w.reset_at && w.reset_at<=Date.now()/1000){w.remaining=100;w.reset_at=null;}});
   mock.tasks.filter(t=>t.status==="running").forEach(t=>{if(!t.started)t.started=Date.now();if(Date.now()-t.started>4200)finishMock(t);});
   if(mock.paused)return;
   const d=demoDecision();let slots=d.limit-mock.tasks.filter(t=>t.status==="running").length;
@@ -43,6 +48,7 @@ if(preview)setInterval(()=>{
 },1000);
 async function api(path,body,method){
   if(preview){
+    if(path==="/api/lab/dashboard")return structuredClone(mock.lab);
     if(path==="/api/budget"||path==="/api/budget/reset"){
       const b=path.endsWith("/reset")?{...defaultBudget}:body;
       if(!b||!Number.isInteger(b.max_concurrent_agents)||b.max_concurrent_agents<1||b.max_concurrent_agents>16||
@@ -61,7 +67,12 @@ async function api(path,body,method){
       const key=body.helpful?"helpful":"unhelpful";item[key]=(item[key]||0)+1;return {ok:true};}
     const lesson=path.match(/^\/api\/lessons\/(\d+)$/);
     if(lesson){const item=mock.lessons.find(l=>l.id===Number(lesson[1]));if(!item)throw Error("Lesson not found");Object.assign(item,body);return {ok:true};}
-    if(path==="/api/dashboard"){mock.dispatch=demoDecision();mock.quota.observed_at=Date.now()/1000;return structuredClone(mock);}
+    if(path==="/api/dashboard"){mock.dispatch=demoDecision();mock.quota.observed_at=Date.now()/1000;
+      const resets=mock.quota.windows.filter(w=>w.remaining<=Math.max(mock.budget_settings.pause_percent,mock.budget_settings.checkpoint_percent,mock.budget_settings.reserve_percent)).map(w=>w.reset_at);
+      mock.quota_wait=mock.dispatch.limit===0?{reason:mock.dispatch.reason,expected_reset_at:resets.length&&resets.every(Boolean)?Math.max(...resets):null}:null;
+      mock.task_quota_waits={};
+      if(mock.quota_wait)for(const t of mock.tasks)if(t.status==="queued"&&t.dependencies.every(id=>mock.tasks.some(x=>x.id===id&&x.status==="completed")))mock.task_quota_waits[t.id]=mock.quota_wait;
+      return structuredClone(mock);}
     if(path==="/api/control"){mock.paused=body.paused;event(null,body.paused?"Dispatch paused":"Dispatch resumed");return {ok:true};}
     if(path==="/api/mock/quota"){mock.quota.windows.forEach(w=>w.remaining=body.remaining);event(null,"Mock quota: "+body.remaining+"%");return {ok:true};}
     if(path==="/api/tasks"){
@@ -85,9 +96,9 @@ async function api(path,body,method){
   const res=await fetch(path,{method:method||(body===undefined?"GET":"POST"),headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await res.json();if(!res.ok)throw Error(data.error||"Request failed");return data;
 }
-let data,selected=null,globalLog=true,filter="all",taskSort="id",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null;
+let data,selected=null,globalLog=true,filter="all",taskSort="id",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null, integratingKind=null, stagedState={taskId:null,status:""};
 function notice(message,error=false){const t=$("toast");t.textContent=message;t.classList.toggle("error",error);t.hidden=false;clearTimeout(notificationTimer);notificationTimer=setTimeout(()=>t.hidden=true,5000);}
-function statusBadge(s){return '<span class="badge badge-'+esc(s)+'">'+esc(s==="review"?"Needs review":s)+'</span>';}
+function statusBadge(s){return '<span class="badge badge-'+esc(s.replaceAll(" ","-"))+'">'+esc(s==="review"?"Needs review":s)+'</span>';}
 function remainingLabel(w){if(!w.reset_at)return "Reset unavailable";const diff=Math.max(0,Math.round(w.reset_at-Date.now()/1000));const days=Math.floor(diff/86400),hours=Math.floor(diff%86400/3600),mins=Math.floor(diff%3600/60);return "Reset in "+(days?days+"d ":"")+(hours?hours+"h ":"")+mins+"m";}
 function blocked(t){return t.dependencies.some(id=>!data.tasks.some(x=>x.id===id&&x.status==="completed"));}
 function render(){
@@ -97,7 +108,7 @@ function render(){
   $("refresh").textContent="Updated "+new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
   $("pause").textContent=data.paused?"Resume dispatch":"Pause dispatch";
   const halted=data.paused||data.dispatch.limit===0;
-  $("dispatch-label").innerHTML='<i></i>'+esc(data.paused?"Dispatch paused":data.dispatch.reason);$("dispatch-label").classList.toggle("halted",halted);
+  $("dispatch-label").innerHTML='<i></i>'+esc(data.paused?"Dispatch paused":data.dispatch.limit===0?"Waiting for quota":data.dispatch.reason);$("dispatch-label").classList.toggle("halted",halted);
   const count=s=>data.tasks.filter(t=>t.status===s).length;
   $("running").textContent=count("running");$("running-sub").textContent=data.dispatch.limit+" dispatch slots · "+data.max_workers+" configured";
   $("queued").textContent=count("queued");$("queued-sub").textContent=data.tasks.filter(t=>t.status==="queued"&&blocked(t)).length+" waiting for dependencies";
@@ -107,18 +118,26 @@ function render(){
     taskSort==="status"?(statusOrder.indexOf(a.status)+1||99)-(statusOrder.indexOf(b.status)+1||99)||a.id-b.id:a.id-b.id;
   const focusedRow=document.activeElement?.closest("#task-list tr[data-id]")?.dataset.id;
   $("task-list").innerHTML=[...data.tasks].sort(compare).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status):t.status===filter)).map(t=>
-    '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(t.status)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
+    '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(data.task_quota_waits?.[t.id]?"waiting for quota":t.status)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
   if(focusedRow)$("task-list").querySelector('tr[data-id="'+focusedRow+'"]')?.focus({preventScroll:true});
   $("empty").hidden=$("task-list").children.length>0;
   const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
   $("quota-windows").innerHTML=q.windows.map(w=>'<div class="window"><div class="window-label"><span>'+esc(w.label)+'</span><strong>'+esc(w.remaining)+'%</strong></div><div class="track"><div class="fill '+(w.remaining<=10?"danger":w.remaining<=40?"warn":"")+'" style="width:'+Math.min(100,Math.max(0,Number(w.remaining)))+'%"></div></div><div class="reset-label">'+esc(remainingLabel(w))+'</div></div>').join("")||'<div class="empty">No usable quota windows.</div>';
-  $("policy").textContent=(q.error?q.error+" · ":"")+data.dispatch.reason;$("policy").classList.toggle("warn",data.dispatch.limit===0||data.dispatch.conservative);
+  const wait=data.quota_wait;
+  const reset=wait?.expected_reset_at?" · Expected reset: "+new Date(wait.expected_reset_at*1000).toLocaleString():" · Reset time unavailable";
+  $("policy").textContent=(q.error?q.error+" · ":"")+(wait?"Waiting for quota: "+wait.reason+reset:data.dispatch.reason);$("policy").classList.toggle("warn",data.dispatch.limit===0||data.dispatch.conservative);
   $("worker-limit").textContent=data.paused?0:data.dispatch.limit;$("reserve").textContent=data.reserve_percent+"%";$("mock-controls").hidden=data.mode!=="mock";
   if(data.budget_settings&&!budgetDirty) fillBudget(data.budget_settings);
   $("budget-source").textContent=data.budget_overridden?"Saved in the factory database.":"Using configuration defaults.";
   if(!$("task-dialog").open)$("role").innerHTML=data.roles.map(r=>'<option>'+esc(r)+'</option>').join("");
   renderDetail();
   window.ExcudeWorkflow?.render(data);
+}
+function renderLab(lab){
+  const items=[["Manifest",lab.manifest],["Approval",lab.approval],["Evidence",lab.evidence],["Cleanup",lab.cleanup]];
+  $("lab-caption").textContent=lab.source==="saved synthetic reports"?"Validated against current saved reports":"Synthetic preview snapshot";
+  $("lab-status").innerHTML=items.map(([label,item])=>'<article class="lab-item"><div class="dt">'+esc(label)+'</div><strong>'+esc(item.status)+'</strong><p>'+esc(item.summary)+'</p>'+(item.id?'<code>'+esc(item.id)+'</code>':"")+'</article>').join("");
+  $("lab-status").dataset.dispatchEnabled=String(lab.dispatch_enabled);
 }
 function dispatchReason(task){
   if(data.dispatch_reasons?.[task.id])return data.dispatch_reasons[task.id];
@@ -151,21 +170,30 @@ function renderDetail(){
   }
   if(evidenceState!==stateKey){
     evidenceState=stateKey;
+    stagedState={taskId:null,status:""};
     void loadDocuments(t.id);
     if(t.worktree){void loadDiff(t.id);void loadVerifications(t.id);}
   }
   $("detail-caption").textContent="Task #"+t.id+" · "+t.role;
   const canContinue=(data.continuable_reviews||[]).includes(t.id);
   let dispatchExplanation=t.status==="queued"?dispatchReason(t):"";
+  const taskWait=data.task_quota_waits?.[t.id];
+  if(taskWait)dispatchExplanation="Waiting for quota: "+taskWait.reason+(taskWait.expected_reset_at?" · Expected reset: "+new Date(taskWait.expected_reset_at*1000).toLocaleString():" · Reset time unavailable");
   if(dispatchExplanation.includes("Conservation mode")){
     const window=[...(data.quota.windows||[])].sort((a,b)=>a.remaining-b.remaining)[0];
     if(window?.reset_at)dispatchExplanation+=" Next reported reset: "+new Date(window.reset_at*1000).toLocaleString()+".";
   }
-  const buttons=needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?'<button data-action="approve" class="primary">Approve'+(data.mode==="codex"?" and merge":" simulated result")+'</button><button data-action="retry" class="secondary">Request rework</button><button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
+  const checkpoint=t.status==="queued"&&(data.approval_roles||[]).includes(t.role);
+  const stagedPassed=stagedState.taskId===t.id&&stagedState.status==="staged_verified";
+  const stagedConflict=stagedState.taskId===t.id&&stagedState.status==="staged_conflict";
+  const liveReviewButtons=stagedConflict?'<button data-action="retry" class="primary">Ask agent to resolve conflicts</button><button data-action="approve" class="secondary">Recheck merge</button>':stagedPassed?'<button data-action="integrate_verified" class="primary">Integrate verified tree</button><button data-action="approve" class="secondary">Re-run staged verification</button>':'<button data-action="approve" class="primary">Run staged verification</button><button data-action="integrate_verified" class="secondary">Integrate verified tree</button>';
+  const buttons=checkpoint?'<button data-action="checkpoint" class="primary">Record approval</button><button data-action="cancel" class="secondary">Cancel</button>':needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?(data.mode==="codex"?liveReviewButtons:'<button data-action="approve" class="primary">Approve simulated result</button>')+(stagedConflict?'':'<button data-action="retry" class="secondary">Request rework</button>')+'<button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
   $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(t.status)+'</div><div class="detail-grid">'+
     [["Role",t.role],["Model",t.model||"Not assigned"],["Attempts",t.attempts],["Dependencies",t.dependencies.join(", ")||"None"],["Branch",t.branch||"—"],["Thread",t.thread_id||"—"],["Worktree",t.worktree||"—"]].map(([k,v])=>'<div><div class="dt">'+esc(k)+'</div><div class="dd">'+esc(v)+'</div></div>').join("")+
     '</div><div class="dt">Objective</div><p class="detail-text">'+esc(t.objective)+'</p><div class="dt">Acceptance criteria</div><p class="detail-text">'+esc(t.acceptance)+'</p>'+(t.summary?'<div class="dt">Latest result</div><div id="worker-summary" class="markdown-body"></div>':"")+
     (dispatchExplanation?'<p class="dispatch-explanation">'+esc(dispatchExplanation)+'</p>':"")+
+    (stagedConflict&&t.status==="review"?'<p class="dispatch-explanation">Main is unchanged. Ask the agent to resolve the conflicts in the task worktree, then verify again.</p>':"")+
+    (t.status==="review"&&data.mode==="codex"?'<p class="dispatch-explanation">Staged verification runs host checks and leaves this task in review. Integration is a separate action that rechecks the verified tree.</p>':"")+
     '<div class="detail-actions">'+buttons+'</div>';
   if(t.summary)ExcudeRender.markdown($("worker-summary"),t.summary);
   $("review-actions").innerHTML=buttons;
@@ -178,7 +206,7 @@ function renderDetail(){
     }
   }
   $("integration-progress").hidden=integratingTask===null;
-  $("integration-progress").textContent=integratingTask===null?"":"Integrating task #"+integratingTask+" · committing, merging and verifying…";
+  $("integration-progress").textContent=integratingTask===null?"":integratingKind==="approve"?"Verifying staged changes for task #"+integratingTask+" · main remains unchanged…":"Integrating verified tree for task #"+integratingTask+" into main…";
 }
 let documentRuns=[];
 function showDocument(key){
@@ -197,7 +225,7 @@ $("review-actions").onclick=e=>{
   const button=e.target.closest("[data-action]");
   if(!button)return;
   const action=button.dataset.action;
-  if(!["approve","retry","cancel","dispatch","decision","continue_review"].includes(action))return;
+  if(!["approve","integrate_verified","retry","cancel","dispatch","decision","continue_review"].includes(action))return;
   $("task-details").querySelector('[data-action="'+action+'"]')?.click();
 };
 // Local Markdown links stay inside the task worktree and open in the viewer.
@@ -311,10 +339,14 @@ async function loadVerifications(id){
     const result=await api("/api/tasks/"+id+"/verifications");
     if(selected!==id)return;
     const runs=result.runs||[];
+    const latestStage=runs.find(run=>run.status.startsWith("staged_"));
+    const legacyConflict=latestStage?.status==="staged_failed"&&/CONFLICT|unresolved conflict markers/.test(latestStage.report||"");
+    stagedState={taskId:id,status:legacyConflict?"staged_conflict":latestStage?.status||""};
     $("verification-results").innerHTML=runs.map(run=>{
-      const current=run.fingerprint===result.current_fingerprint;
-      return '<div class="verification-result"><strong>'+esc(run.status)+'</strong> · '+esc(current?"Current source":"Older source")+' · '+esc(messageTime(run.created_at))+'<p>'+esc(run.report)+'</p></div>';
+      const source=run.status.startsWith("staged_")?"Staged integration":run.fingerprint===result.current_fingerprint?"Current source":"Older source";
+      return '<div class="verification-result"><strong>'+esc(run.status)+'</strong> · '+esc(source)+' · '+esc(messageTime(run.created_at))+'<p>'+esc(run.report)+'</p></div>';
     }).join("")||'<p class="board-help">No host verification recorded.</p>';
+    if(data)renderDetail();
   }catch(error){if(selected===id)$("verification-results").textContent=error.message;}
 }
 $("run-verification").onclick=async()=>{
@@ -432,7 +464,7 @@ async function renderEvents(){
   visibleEvents=new Map(events.map(e=>[String(e.id),e]));
   $("events").innerHTML=events.map(e=>'<div class="event"><time datetime="'+esc(e.created_at)+'">'+esc(new Date(e.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))+'</time><div>'+(e.task_id?'<strong>Task #'+esc(e.task_id)+'</strong>':"<strong>Factory</strong>")+'<p>'+esc(e.message)+'</p>'+(e.detail?'<button type="button" class="secondary small" data-event-command="'+esc(e.id)+'">View command</button>':"")+'</div></div>').join("")||'<div class="empty">No events yet.</div>';
 }
-async function refresh(){if(busy)return;busy=true;try{data=await api("/api/dashboard");if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
+async function refresh(){if(busy)return;busy=true;try{const results=await Promise.all([api("/api/dashboard"),api("/api/lab/dashboard")]);data=results[0];renderLab(results[1]);if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
 async function mutate(path,body){try{const result=await api(path,body);await refresh();return result;}catch(e){notice(e.message,true);throw e;}}
 $("pause").onclick=()=>{if(data)mutate("/api/control",{paused:!data.paused}).catch(()=>{});};
 $("new-task").onclick=()=>{$("task-form").reset();$("form-error").textContent="";$("task-dialog").showModal();};
@@ -451,13 +483,25 @@ $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));
 $("task-list").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();selectRow(e.target.closest("tr[data-id]"));}};
 $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if(!b||selected===null)return;const action=b.dataset.action;
   if(action==="decision"){$("decision-input").focus();return;}
+  if(action==="checkpoint"){
+    const feedback=prompt("Record your decision and the evidence reviewed. Approval may unblock dependent tasks.");
+    if(!feedback?.trim())return;
+    try{await mutate("/api/tasks/"+selected+"/action",{action:"approve",feedback});notice("Checkpoint recorded");}catch{}
+    return;
+  }
   if(data.mode==="codex"&&action==="continue_review"&&!confirm("Queue another review round using the remaining model tier? It may start immediately and consume Codex allowance."))return;
   if(data.mode==="codex"&&action==="dispatch"&&!confirm("Dispatch only this task now? It will use Codex allowance. The queue's pause setting stays unchanged."))return;
   if(data.mode==="codex"&&action==="retry"&&!confirm("Confirm no old worker is still running and inspect the existing worktree before retrying."))return;
-  if(data.mode==="codex"&&action==="approve"&&!confirm("Approve this task? Excude will commit its changes, merge into main, run integration checks and remove the task worktree after verification. The branch will be kept."))return;
+  if(data.mode==="codex"&&action==="approve"&&!confirm("Run configured host gates on a staged merge? Main will remain unchanged."))return;
+  if(data.mode==="codex"&&action==="integrate_verified"&&!confirm("Integrate the currently verified tree into main and remove the task worktree?"))return;
   const id=selected;
-  if(data.mode==="codex"&&action==="approve"){integratingTask=id;renderDetail();}
-  b.disabled=true;try{await mutate("/api/tasks/"+id+"/action",{action,feedback:action==="retry"?$("feedback").value:undefined});notice(action==="dispatch"?"Task dispatched":"Task updated");}catch{}finally{integratingTask=null;b.disabled=false;if(data)renderDetail();}
+  if(data.mode==="codex"&&["approve","integrate_verified"].includes(action)){integratingTask=id;integratingKind=action;renderDetail();}
+  b.disabled=true;try{
+    const result=await mutate("/api/tasks/"+id+"/action",{action,feedback:action==="retry"?$("feedback").value:undefined});
+    if(action==="approve"&&result.integration_ready){await loadVerifications(id);notice("Staged verification passed. Review the result, then integrate the verified tree.");}
+    else if(action==="integrate_verified")notice("Task integrated and completed.");
+    else notice(action==="dispatch"?"Task dispatched":"Task updated");
+  }catch{if(action==="approve")await loadVerifications(id);}finally{integratingTask=null;integratingKind=null;b.disabled=false;if(data)renderDetail();}
 };
 $("decision-form").onsubmit=async e=>{
   e.preventDefault();const id=decisionTask,feedback=$("decision-input").value.trim();

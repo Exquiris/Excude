@@ -24,10 +24,25 @@ review/blocked/failed/interrupted -> queued (explicit retry; fresh ladder)
 Dependency creation only references preexisting task IDs; plan importer topologically orders symbolic keys before creating them. Dependencies are satisfied only by completed tasks, not mere worker success. In live mode explicit operator approval commits and merges reviewed changes, runs integration checks, and removes the task worktree after verification. Failed integration retains the worktree for recovery.
 
 ## Budget and model policy
-The strictest reported quota governs dispatch. 4 simultaneous workers maximum, 2 in conservation, 1 high-priority only close to reserve, 0 at checkpoint/reserve threshold. Unknown/stale quota or explicit backend-denied ordinary usage blocks dispatch. Monitor every 60 seconds; automatic normal dispatch resumes on an eligible fresh snapshot (unless manually paused). Individual interrupted tasks intentionally require operator recovery.
+The strictest reported quota governs dispatch. 4 simultaneous workers maximum, 2 in conservation, 1 high-priority only close to reserve, 0 at checkpoint/reserve threshold. Unknown/stale quota or explicit backend-denied ordinary usage blocks dispatch. The scheduler persists its quota wait reason and reset estimate separately from manual pause and leaves tasks queued without claiming attempts. The monitor checks at the configured interval (60 seconds by default) or the next reported reset, whichever comes first. Dispatch resumes only after a fresh eligible snapshot and while manual pause is off. A reset estimate is not authorization; missing or stale reset information falls back to the monitor interval. The dashboard also identifies tasks deferred by priority or model restrictions. Individual interrupted tasks intentionally require operator recovery.
 Luna x2 -> Sol x2 -> Astra x1; planning/architecture/integration/performance start on Sol. Conservation waits for higher-tier tasks rather than silently downgrading them. Role assignment/model identifiers are configurable. Escalation is triggered by explicit worker/gate failure, not by subjective quality guesses. A completed Codex turn is not proof that implementation succeeded: review and actual validation are required.
 Quota snapshots are coarse and not reservations. Workers already running can cross limits before the next poll; account-side usage/credit controls remain necessary. Do not assume the "allow_paid_overage" flag can enforce a billing cap outside the orchestrator. It blocks dispatch when telemetry reports available credits in the default configuration; it never buys or redeems credits.
 Fresh tasks use new bounded Codex turns, retaining files, thread IDs, previous result, attempt and logs. The starter does not automatically resume the prior thread. Retry after inspecting retained changes and any surviving worker processes. Hard process termination is not guaranteed to kill grandchildren. Maintain conventional incremental project checkpoints.
 
 ## Interfaces and future expansion
 Provider plugin trait, SDK/app-server persistent event transport, worker leases/heartbeats, process groups, dedicated per-project store, task graph amendment, planner agent structured output/import automation, immutable artifact manifests, isolated GPU benchmarking workers, validation outputs and memory/indexed docs are logical next steps. Current profiling, Blender, audio and Playwright capabilities are profile contracts plus optional configured shell gates; no external image/audio generators or game engine are bundled. The role worker uses tools installed locally under Codex’s normal permissions.
+
+## Security engineering profile
+
+Optional profile settings assign workflow guidance, read-only roles,
+mandatory verification roles and approval-only roles. Workflow files are
+loaded as text from operator-configured paths. Approval-only tasks are never
+dispatched and require completed prerequisites and a recorded decision.
+The local API does not authenticate human identity. The security profile
+remains mock-only. See [operations](SECURITY-DISCOVERY-OPERATIONS.md) and
+[verification](SECURITY-FACTORY-VERIFICATION.md) for the current limits.
+
+Phase 2 adds a [manifest and backend contract](SECURITY-PHASE-2-CONTRACT.md).
+Security profiles cannot run host gates or live sessions. Legacy live integration
+uses a staged verification action followed by a separate integration action.
+The local API cannot authenticate human identity.

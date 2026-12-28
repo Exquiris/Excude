@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "Synthetic count validation",
+  "repository": "/REPLACE/WITH/DISPOSABLE/REPOSITORY",
+  "max_workers": 1,
+  "max_attempts": 2,
+  "timeout_secs": 600,
+  "tasks": [
+    {
+      "key": "implement",
+      "title": "Reject negative counts",
+      "role": "native",
+      "objective": "Update parse_count to reject negative integers with ValueError. Preserve positive parsing.",
+      "acceptance": "The supplied unit tests pass. Do not change tests."
+    },
+    {
+      "key": "review",
+      "title": "Review count validation",
+      "role": "qa",
+      "objective": "Independently inspect the implementation and verify the acceptance tests. Report concrete corrections if needed.",
+      "acceptance": "Review confirms the behavior and records test evidence against the implementation artifact.",
+      "depends_on": ["implement"]
+    }
+  ]
+}

@@ -10,11 +10,12 @@
   <script src="render.js" defer></script>
   <script src="app.js" defer></script>
   <script src="workflow.js" defer></script>
+  <script src="autonomy.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="./"><img class="brand-logo" src="../assets/excude-mark.svg" alt=""><span>Excude<span class="brand-sub">Software factory</span></span></a>
-    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-workflow" aria-pressed="false">Workflow</button><button class="secondary" id="open-lessons">Lessons</button><button id="new-task" class="primary">+ New task</button></div>
+    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-workflow" aria-pressed="false">Workflow</button><button class="secondary" id="open-lessons">Lessons</button><button class="secondary" id="open-objectives" hidden>Objectives</button><button id="new-task" class="primary">+ New task</button></div>
   </header>
   <main class="shell">
     <div id="dashboard-view">
@@ -25,6 +26,11 @@
       <article class="panel stat"><div class="stat-label">Queued</div><div class="stat-value" id="queued">—</div><div class="stat-sub" id="queued-sub">Waiting for dependencies</div></article>
       <article class="panel stat"><div class="stat-label">Needs review</div><div class="stat-value" id="review">—</div><div class="stat-sub">Manual acceptance</div></article>
       <article class="panel stat"><div class="stat-label">Completed</div><div class="stat-value" id="completed">—</div><div class="stat-sub">Accepted tasks</div></article>
+    </section>
+    <section class="panel lab-panel" aria-labelledby="lab-heading">
+      <div class="section-header"><div><h2 id="lab-heading">Synthetic lab status</h2><p id="lab-caption">Read-only qualification snapshot</p></div><span class="lab-lock">Dispatch disabled</span></div>
+      <div id="lab-status" class="lab-status" aria-live="polite"></div>
+      <p class="board-help lab-note">Synthetic records only. This view cannot grant approval, start a VM, or perform cleanup.</p>
     </section>
     <section class="columns">
       <article class="panel tasks-panel">

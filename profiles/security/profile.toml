@@ -1,0 +1,36 @@
+name = "Security engineering"
+contract = "profiles/security/contract.md"
+roles = ["researcher", "architect", "implementer", "tester", "verifier", "security", "owner"]
+mock_only = true
+manifest_required = true
+required_capabilities = ["structured_events", "cancellation", "evidence"]
+evidence_retention_days = 7
+guard_repository = "../engineering-guard"
+verification_policy_version = "security-verification-v1"
+read_only_roles = ["researcher", "architect", "tester", "verifier", "security"]
+required_verification_roles = ["implementer", "tester", "verifier", "security"]
+approval_roles = ["owner"]
+review_rounds = 2
+
+[route]
+researcher = "sol"
+architect = "sol"
+verifier = "sol"
+security = "sol"
+
+[workflows]
+researcher = ["research"]
+architect = ["research", "align"]
+implementer = ["implement", "testing"]
+tester = ["testing"]
+verifier = ["verify"]
+security = ["security", "stride"]
+
+[workflow_sources]
+research = "../engineering-guard/.agents/skills/research/SKILL.md"
+align = "../engineering-guard/.agents/skills/align/SKILL.md"
+implement = "../engineering-guard/.agents/skills/implement/SKILL.md"
+testing = "../engineering-guard/.agents/skills/testing/SKILL.md"
+verify = "../engineering-guard/.agents/skills/verify/SKILL.md"
+security = "../engineering-guard/.agents/skills/security/SKILL.md"
+stride = "../engineering-guard/.agents/skills/stride/SKILL.md"

@@ -6,6 +6,39 @@ const { JSDOM } = require("jsdom");
 const ui = path.join(__dirname, "..");
 const read = name => fs.readFileSync(path.join(ui, name), "utf8");
 
+test("lab panel displays synthetic lifecycle status without dispatch controls", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  await new Promise(resolve=>setImmediate(resolve));
+  const panel=window.document.querySelector("#lab-status");
+  assert.equal(panel.dataset.dispatchEnabled,"false");
+  for(const label of ["Manifest","Approval","Evidence","Cleanup"])assert.match(panel.textContent,new RegExp(label));
+  assert.match(panel.textContent,/not granted/);
+  assert.match(panel.textContent,/partial/);
+  assert.match(window.document.querySelector("#lab-caption").textContent,/preview snapshot/);
+  assert.equal(window.document.querySelector(".lab-panel button"),null);
+  assert.match(window.document.querySelector(".lab-note").textContent,/cannot grant approval, start a VM, or perform cleanup/);
+  dom.window.close();
+});
+
+test("quota wait displays reset time and preserves manual pause", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  await new Promise(resolve=>setImmediate(resolve));
+  await run('api("/api/mock/quota",{remaining:9}).then(()=>api("/api/control",{paused:true})).then(()=>refresh())');
+  assert.match(window.document.querySelector("#dispatch-label").textContent,/Dispatch paused/);
+  assert.match(window.document.querySelector("#policy").textContent,/Waiting for quota.*Expected reset/);
+  await run('api("/api/control",{paused:false}).then(()=>refresh())');
+  assert.match(window.document.querySelector("#dispatch-label").textContent,/Waiting for quota/);
+  dom.window.close();
+});
+
 test("dispatch budget can be edited and restored in preview", async () => {
   const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
   const {window}=dom;
@@ -138,6 +171,10 @@ test("review inspector displays documents and a structured patch", async () => {
   const task = { id: 2, title: "Simulation", role: "simulation", status: "review", priority: 1, attempts: 1,
     dependencies: [], objective: "Implement", acceptance: "Test", worktree: "/tmp/task", summary: "**Done** [assets](/Users/example/ASSETS.md)" };
   const responses = {
+    "/api/lab/dashboard": { source:"synthetic", read_only:true, dispatch_enabled:false,
+      manifest:{status:"checked",id:"demo-manifest-001",summary:"Synthetic manifest verified"},
+      approval:{status:"not granted",summary:"No approval"}, evidence:{status:"synthetic",summary:"No process started"},
+      cleanup:{status:"report only",summary:"No cleanup action"} },
     "/api/dashboard": { project: "Game", profile: "Game", mode: "codex", roles: ["simulation"],
       paused: true, max_workers: 2, reserve_percent: 10, dispatch: { limit: 1, reason: "Normal" },
       quota: { source: "mock", windows: [] }, tasks: [task, { ...task, id: 1, title: "Earlier", status: "queued", priority: 3 }], events: [
@@ -193,7 +230,7 @@ test("review inspector displays documents and a structured patch", async () => {
   window.document.querySelector("#activity-tab").click();
   const actions = window.document.querySelector("#review-actions");
   assert.equal(actions.hidden, false);
-  assert.deepEqual([...actions.querySelectorAll("button")].map(b => b.dataset.action), ["approve", "retry", "cancel"]);
+  assert.deepEqual([...actions.querySelectorAll("button")].map(b => b.dataset.action), ["approve", "integrate_verified", "retry", "cancel"]);
   const select = window.document.querySelector("#document-select");
   const round = window.document.querySelector("#document-round");
   assert.deepEqual([...round.options].map(o => o.textContent), ["Round 2 · Latest", "Round 1"]);
@@ -222,5 +259,89 @@ test("review inspector displays documents and a structured patch", async () => {
   window.document.querySelector('tr[data-id="2"]').click();
   dispatch = window.document.querySelector("#task-details [data-action=dispatch]");
   assert.equal(dispatch.disabled, false);
+  dom.window.close();
+});
+
+test("approval checkpoint offers a decision instead of dispatch", async () => {
+  const dom = new JSDOM(fs.readFileSync(path.join(__dirname, "../index.html"), "utf8"),
+    {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;
+  window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext();
+  const run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])
+    run(fs.readFileSync(path.join(__dirname,"..",file),"utf8"));
+  await new Promise(resolve=>setImmediate(resolve));
+  run('data.approval_roles=["owner"];data.tasks[0].role="owner";data.tasks[0].status="queued";selected=1;render()');
+  assert.ok(window.document.querySelector('#task-details [data-action="checkpoint"]'));
+  assert.equal(window.document.querySelector('#task-details [data-action="dispatch"]'),null);
+  dom.window.close();
+});
+
+test("live review distinguishes staged verification from integration", async () => {
+  const dom = new JSDOM(read("index.html"), { url: "http://localhost:8791/", runScripts: "outside-only" });
+  const { window } = dom;
+  window.setInterval = () => 0;
+  window.confirm = () => true;
+  const task = { id: 2, title: "Source review", role: "architect", status: "review", priority: 2,
+    attempts: 1, dependencies: [], objective: "Review pinned source", acceptance: "Cited memo",
+    worktree: "/tmp/task-2", summary: "Memo ready" };
+  const actions = [];
+  const respond = value => ({ ok: true, json: async () => value });
+  window.fetch = async (url, options = {}) => {
+    if (url === "/api/lab/dashboard") return respond({ source:"synthetic", read_only:true, dispatch_enabled:false,
+      manifest:{status:"checked",id:"demo-manifest-001",summary:"Synthetic manifest verified"},
+      approval:{status:"not granted",summary:"No approval"}, evidence:{status:"synthetic",summary:"No process started"},
+      cleanup:{status:"report only",summary:"No cleanup action"} });
+    if (url === "/api/dashboard") return respond({ project: "Research", profile: "Native", mode: "codex",
+      roles: ["architect"], paused: true, max_workers: 1, reserve_percent: 10,
+      dispatch: { limit: 1, reason: "Paused" }, quota: { source: "mock", windows: [] },
+      tasks: [task], events: [] });
+    if (url === "/api/tasks/2/verifications") return respond({ current_fingerprint: "worktree-source",
+      runs: [{ status: "staged_verified", fingerprint: "staged-tree-and-policy", created_at: "2026-12-27T17:20:00Z",
+        report: "Staged gates passed: pinned-public-docs-memo" }] });
+    if (url === "/api/tasks/2/action") {
+      const action = JSON.parse(options.body).action;
+      actions.push(action);
+      if (action === "integrate_verified") task.status = "completed";
+      return respond(action === "approve" ? { ok: true, integration_ready: true } : { ok: true });
+    }
+    if (url === "/api/tasks/2/documents") return respond({ runs: [] });
+    if (url === "/api/tasks/2/diff") return respond({ status: " M research-memo.md", patch: "", truncated: false });
+    return respond([]);
+  };
+  for (const file of ["vendor/marked.umd.js", "vendor/purify.min.js", "render.js", "app.js"])
+    window.eval(read(file));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick(); await tick();
+  assert.match(window.document.querySelector("#verification-results").textContent, /Staged integration/);
+  assert.doesNotMatch(window.document.querySelector("#verification-results").textContent, /Older source/);
+  window.document.querySelector('#review-actions [data-action="approve"]').click();
+  await tick(); await tick();
+  assert.deepEqual(actions, ["approve"]);
+  assert.match(window.document.querySelector("#toast").textContent, /Staged verification passed/);
+  assert.equal(task.status, "review");
+  window.document.querySelector('#review-actions [data-action="integrate_verified"]').click();
+  await tick(); await tick();
+  assert.deepEqual(actions, ["approve", "integrate_verified"]);
+  assert.equal(task.status, "completed");
+  assert.match(window.document.querySelector("#toast").textContent, /integrated and completed/);
+  dom.window.close();
+});
+
+test("merge conflicts offer agent resolution without blocking task inspection", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  await new Promise(resolve=>setImmediate(resolve));
+  run('data.mode="codex";data.tasks[0].status="review";selected=data.tasks[0].id;stagedState={taskId:selected,status:"staged_conflict"};renderDetail()');
+  const details=window.document.querySelector("#task-details");
+  assert.match(details.textContent,/Main is unchanged/);
+  assert.match(details.querySelector('[data-action="retry"]').textContent,/Ask agent to resolve conflicts/);
+  assert.equal(details.querySelector('[data-action="retry"]').disabled,false);
+  assert.ok(details.querySelector('[data-action="approve"]'));
   dom.window.close();
 });

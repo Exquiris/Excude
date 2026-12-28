@@ -214,6 +214,15 @@
   #workflow-graph { padding: 20px; gap: 48px; }
 }
 .workflow-reason { margin: 0 20px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; font-size: 12px; overflow-wrap: anywhere; }
+.lab-panel { margin: 0 0 18px; }
+.lab-lock { border: 1px solid #6d5940; border-radius: 6px; color: var(--amber); background: #30271d; padding: 5px 9px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.lab-status { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 0 20px 12px; }
+.lab-item { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 12px; overflow-wrap: anywhere; }
+.lab-item strong { display: block; margin: 4px 0; text-transform: capitalize; }
+.lab-item p { margin: 0; color: var(--sub); font-size: 12px; }
+.lab-note { margin: 0 20px 16px; }
+@media (max-width: 800px) { .lab-status { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .lab-status { grid-template-columns: 1fr; } }
 
 .workflow-scope { display: flex; align-items: center; gap: 8px; color: var(--sub); font-size: 12px; }
 .workflow-scope select { color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
@@ -233,6 +242,7 @@
 #decision-form textarea { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 10px; resize: vertical; }
 #decision-form button { justify-self: start; }
 .dispatch-explanation { margin: 8px 0; padding: 10px 12px; border-left: 3px solid var(--amber); background: var(--panel-2); color: var(--sub); font-size: 12px; overflow-wrap: anywhere; }
+.badge-waiting-for-quota { color: var(--amber); background: #372c1d; border-color: #5b492c; }
 
 .usage-tabs { display:flex; gap:4px; margin:0 20px 15px; padding:4px; border:1px solid var(--line); border-radius:8px; }
 .usage-tabs button { flex:1; background:transparent; color:var(--sub); border:0; padding:7px; font-size:12px; }

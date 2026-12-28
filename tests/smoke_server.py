@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end smoke against a compiled Rust mock service in an isolated temp dir."""
-import argparse,json,os,pathlib,shutil,signal,socket,subprocess,tempfile,time
+import argparse,json,os,pathlib,shutil,signal,socket,sqlite3,subprocess,tempfile,time
 from urllib.request import Request,urlopen
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser(description=__doc__)
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as temp:
         a=task("Smoke parent",[]);b=task("Smoke child",[a])
         api(f"/api/tasks/{a}/messages",{"kind":"decision","body":"Keep the public API stable."})
         messages=api(f"/api/tasks/{a}/messages")
-        assert len(messages)==1 and messages[0]["author"]=="human" and messages[0]["kind"]=="decision"
+        assert len(messages)==1 and messages[0]["author"]=="local_api_unverified" and messages[0]["kind"]=="decision"
         assert api(f"/api/tasks/{b}/messages")==[]
         api("/api/control",{"paused":False})
         time.sleep(1.3);assert state(a)=="queued" and state(b)=="queued"
@@ -57,6 +57,28 @@ with tempfile.TemporaryDirectory() as temp:
         api("/api/budget/reset",{})
         assert not api("/api/dashboard")["budget_overridden"]
         assert api("/api/dashboard")["budget_settings"]["conservation_percent"]==40
+        # Persist a quota wait through a restart, then let the mock windows reset.
+        api("/api/control",{"paused":True})
+        api("/api/mock/quota",{"remaining":9})
+        waiting=task("Wait for reset",[])
+        api("/api/control",{"paused":False})
+        wait_for(lambda:api("/api/dashboard")["quota_wait"])
+        proc.send_signal(signal.SIGINT);proc.communicate(timeout=5)
+        with sqlite3.connect(root/".factory/mock/factory.db") as db:
+            quota=json.loads(db.execute("SELECT value FROM settings WHERE key='mock_quota'").fetchone()[0])
+            reset=int(time.time())+5
+            for window in quota["windows"]:window["reset_at"]=reset
+            db.execute("UPDATE settings SET value=? WHERE key='mock_quota'",(json.dumps(quota),))
+        proc=subprocess.Popen([str(binary)],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        wait_for(lambda:api("/api/dashboard")["quota_wait"])
+        assert api("/api/dashboard")["paused"]  # shutdown preserves manual pause
+        api("/api/control",{"paused":False})
+        board=api("/api/dashboard")
+        queued=next(t for t in board["tasks"] if t["id"]==waiting)
+        assert queued["status"]=="queued" and queued["attempts"]==0
+        wait_for(lambda:state(waiting)=="review")
+        assert next(t for t in api("/api/dashboard")["tasks"] if t["id"]==waiting)["attempts"]==1
+        assert api("/api/dashboard")["quota_wait"] is None
         print("Compiled mock service: quota guard, workflow and persistent budget controls smoke passed.")
     finally:
         proc.send_signal(signal.SIGINT)
