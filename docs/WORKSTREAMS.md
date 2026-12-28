@@ -4,11 +4,13 @@ Status tracker · 28 December 2026
 
 ## Stream A — cold recovery walk
 
-**Status:** Static handover inventory complete. The cold walk has not run.
+**Status:** Static self-walk completed on a disposable synthetic packet. An independent fresh-worker walk has not run.
 
 The current handover records the task, status, worker report, changed-file status, selected verification activity, and a human-review reminder. The task record holds attempt, thread, worktree, and branch data separately. A fresh evaluator has not yet demonstrated that it can find and correctly combine this state.
 
-**Next:** prepare a disposable interrupted-task fixture and baseline file manifest. Compare the current artifacts with a minimal linked variant. A model-backed evaluator needs a separately reviewed synthetic execution boundary; until then, keep work read-only.
+In the synthetic walk, two files were read: `handover.md` and `task-record.json`. The walk correctly identified task 17, attempt 2, interrupted status, worktree, branch, and the passed `cargo check`. It correctly treated the started expiration test as unresolved. It could not identify an exact revision because the task record did not store one, and it could not confirm that retry was safe without checking for a surviving worker. The safest next step was to inspect current Git state and worker lifecycle before retrying. This is a gap found in the synthetic packet, not a measured failure of a fresh model-backed worker.
+
+**Next:** compare the current artifact shape with a minimal linked variant and decide whether explicit revision/process-state references help. A model-backed evaluator needs a separately reviewed synthetic execution boundary; until then, keep work read-only.
 
 ## Stream B — lesson proposal funnel
 

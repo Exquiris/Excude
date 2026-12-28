@@ -6,6 +6,7 @@ Notable changes to Excude are recorded here.
 
 ### Added
 - Add a visible status tracker for the recovery and lesson workstreams.
+- Record the first synthetic recovery walk and its missing revision/process-state fields.
 
 ### Fixed
 - Render Markdown line references with a source-line marker on the corresponding rendered block.
