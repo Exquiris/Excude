@@ -426,6 +426,114 @@ fn copy_review_files(source: &Path, checkout: &Path, files: &[PathBuf]) -> Resul
     Ok(())
 }
 
+/// Completed tasks may no longer have a worktree. Read their registered branch
+/// directly from Git without checking out files or following symlinks.
+pub async fn read_task_document(
+    repo: &Path,
+    task: &Task,
+    requested: &str,
+    from: Option<&str>,
+) -> Result<serde_json::Value> {
+    let root = Path::new(
+        task.worktree
+            .as_deref()
+            .context("no task worktree recorded")?,
+    );
+    if root.exists() {
+        return read_document(task, requested, from).await;
+    }
+    let branch = task.branch.as_deref().context("no task branch recorded")?;
+    anyhow::ensure!(
+        branch == format!("factory/task-{}", task.id),
+        "unexpected task branch"
+    );
+    let head = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .await?;
+    let requested = Path::new(requested);
+    let joined = if requested.is_absolute() {
+        requested
+            .strip_prefix(root)
+            .context("document is outside the task worktree")?
+            .to_path_buf()
+    } else {
+        let parent = from
+            .and_then(|f| Path::new(f).parent())
+            .unwrap_or(Path::new(""));
+        parent.join(requested)
+    };
+    let mut relative = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                anyhow::ensure!(
+                    !name.to_string_lossy().starts_with('.'),
+                    "hidden files cannot be opened"
+                );
+                relative.push(name);
+            }
+            std::path::Component::ParentDir => {
+                anyhow::ensure!(relative.pop(), "document is outside the task worktree")
+            }
+            std::path::Component::CurDir => (),
+            _ => bail!("document is outside the task worktree"),
+        }
+    }
+    let extension = supported_extension(&relative)?;
+    let relative = relative.to_str().context("non-UTF8 document path")?;
+    let object = format!("{head}:{relative}");
+    let size: usize = git(repo, &["cat-file", "-s", &object]).await?.parse()?;
+    anyhow::ensure!(size <= 256_000, "document exceeds 256 KB");
+    let output = Command::new("git")
+        .args(["cat-file", "blob", &object])
+        .current_dir(repo)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "document is not a Git blob");
+    let content = String::from_utf8(output.stdout).context("document is not UTF-8")?;
+    let base = git(repo, &["rev-parse", "--verify", &format!("{head}^1")])
+        .await
+        .ok();
+    let mut patch = String::new();
+    let mut truncated = false;
+    if let Some(base) = &base {
+        patch = git(
+            repo,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                base,
+                &head,
+                "--",
+                relative,
+            ],
+        )
+        .await?;
+        if patch.len() > 120_000 {
+            let mut end = 120_000;
+            while !patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            patch.truncate(end);
+            truncated = true;
+        }
+    }
+    Ok(
+        serde_json::json!({"path":relative,"kind":if extension == "md" {"markdown"} else {"source"},
+        "content":content,"patch":patch,"diff_available":base.is_some(),"truncated":truncated}),
+    )
+}
+
 /// Read-only review evidence, including files not yet staged by the worker.
 pub async fn review_diff(repo: &Path, task: &Task) -> Result<serde_json::Value> {
     let path = Path::new(task.worktree.as_ref().context("no worktree recorded")?);
@@ -492,7 +600,62 @@ pub async fn review_diff(repo: &Path, task: &Task) -> Result<serde_json::Value> 
     Ok(serde_json::json!({"status":status,"patch":patch,"truncated":truncated,"base":base}))
 }
 
-/// Read a Markdown document from the assigned worktree for the dashboard.
+fn supported_extension(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        ![
+            "credentials",
+            "secrets",
+            "secret",
+            "auth",
+            "token",
+            "private"
+        ]
+        .iter()
+        .any(|word| name.split(['.', '-', '_']).any(|part| part == *word)),
+        "potentially sensitive files cannot be opened"
+    );
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(
+            extension.as_str(),
+            "md" | "rs"
+                | "py"
+                | "js"
+                | "cjs"
+                | "mjs"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "c"
+                | "h"
+                | "cpp"
+                | "hpp"
+                | "go"
+                | "java"
+                | "swift"
+                | "sh"
+                | "toml"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "css"
+                | "html"
+        ),
+        "unsupported document type"
+    );
+    Ok(extension)
+}
+
+/// Read a supported text document from the assigned worktree for the dashboard.
 /// Canonical paths prevent traversal and symlink escapes.
 pub async fn read_document(
     task: &Task,
@@ -531,12 +694,7 @@ pub async fn read_document(
         path.starts_with(&root),
         "document is outside the task worktree"
     );
-    anyhow::ensure!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("md")),
-        "only Markdown documents can be opened"
-    );
+    let extension = supported_extension(&path)?;
     let relative = path.strip_prefix(&root)?.to_string_lossy().into_owned();
     anyhow::ensure!(
         !Path::new(&relative)
@@ -552,8 +710,81 @@ pub async fn read_document(
     let mut bytes = Vec::new();
     file.take(256_001).read_to_end(&mut bytes).await?;
     anyhow::ensure!(bytes.len() <= 256_000, "document exceeds 256 KB");
-    let markdown = String::from_utf8(bytes).context("document is not UTF-8")?;
-    Ok(serde_json::json!({"path":relative,"markdown":markdown}))
+    let content = String::from_utf8(bytes).context("document is not UTF-8")?;
+    // Compare the current worktree, including committed task changes, to its
+    // merge base with main. Never interpret the requested path as a pathspec.
+    let base = git(&root, &["merge-base", "HEAD", "main"]).await.ok();
+    let mut patch = String::new();
+    let mut truncated = false;
+    if let Some(ref base) = base {
+        let output = Command::new("git")
+            .arg("--literal-pathspecs")
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                &base,
+                "--",
+                &relative,
+            ])
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "could not inspect document changes"
+        );
+        patch = String::from_utf8_lossy(&output.stdout).into_owned();
+        if patch.is_empty() {
+            let tracked = Command::new("git")
+                .args([
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    &relative,
+                ])
+                .current_dir(&root)
+                .output()
+                .await?;
+            if !tracked.status.success() {
+                let output = Command::new("git")
+                    .args([
+                        "diff",
+                        "--no-index",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-color",
+                        "--",
+                        "/dev/null",
+                        &relative,
+                    ])
+                    .current_dir(&root)
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    matches!(output.status.code(), Some(0 | 1)),
+                    "could not inspect new document"
+                );
+                patch = String::from_utf8_lossy(&output.stdout).into_owned();
+            }
+        }
+        if patch.len() > 120_000 {
+            let mut end = 120_000;
+            while !patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            patch.truncate(end);
+            truncated = true;
+        }
+    }
+    Ok(
+        serde_json::json!({"path":relative,"kind":if extension == "md" {"markdown"} else {"source"},
+        "content":content,"patch":patch,"diff_available":base.is_some(),"truncated":truncated}),
+    )
 }
 
 /// Integrate only the task's registered worktree into the checked-out main.
@@ -1039,7 +1270,7 @@ mod tests {
         let doc = read_document(&task, "other.md", Some("docs/nested/ASSETS.md"))
             .await
             .unwrap();
-        assert_eq!(doc["markdown"], "# Other");
+        assert_eq!(doc["content"], "# Other");
         assert!(
             read_document(&task, root.join("outside.md").to_str().unwrap(), None)
                 .await
@@ -1132,6 +1363,40 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn source_viewer_reads_worktree_and_completed_branch_safely() {
+        let (root, state, task, db) = integration_fixture("source-viewer").await;
+        let repo = root.join("repo");
+        let worktree = Path::new(task.worktree.as_ref().unwrap());
+        std::fs::write(worktree.join("module.rs"), "fn example() {}\n").unwrap();
+        let live = read_task_document(&repo, &task, "module.rs", None)
+            .await
+            .unwrap();
+        assert_eq!(live["kind"], "source");
+        assert!(live["patch"].as_str().unwrap().contains("+fn example()"));
+        assert!(read_task_document(&repo, &task, "../outside.rs", None)
+            .await
+            .is_err());
+        let staged = StagedIntegration::create(&repo, &state, &task, &db)
+            .await
+            .unwrap();
+        staged.apply(&repo, &state, &task, &db).await.unwrap();
+        remove_integrated(&repo, &task).await.unwrap();
+        let absolute = worktree.join("module.rs");
+        let saved = read_task_document(&repo, &task, absolute.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(saved["content"], "fn example() {}\n");
+        assert!(saved["patch"].as_str().unwrap().contains("+fn example()"));
+        assert!(read_task_document(&repo, &task, "../../outside.rs", None)
+            .await
+            .is_err());
+        assert!(read_task_document(&repo, &task, "/etc/passwd", None)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn parallel_task_conflict_can_be_resolved_and_verified() {
         let (root, state, task, db) = integration_fixture("conflict-resolution").await;

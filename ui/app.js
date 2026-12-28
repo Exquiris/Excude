@@ -121,8 +121,8 @@ function render(){
     '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(data.task_quota_waits?.[t.id]?"waiting for quota":t.status)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
   if(focusedRow)$("task-list").querySelector('tr[data-id="'+focusedRow+'"]')?.focus({preventScroll:true});
   $("empty").hidden=$("task-list").children.length>0;
-  const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
-  $("quota-windows").innerHTML=q.windows.map(w=>'<div class="window"><div class="window-label"><span>'+esc(w.label)+'</span><strong>'+esc(w.remaining)+'%</strong></div><div class="track"><div class="fill '+(w.remaining<=10?"danger":w.remaining<=40?"warn":"")+'" style="width:'+Math.min(100,Math.max(0,Number(w.remaining)))+'%"></div></div><div class="reset-label">'+esc(remainingLabel(w))+'</div></div>').join("")||'<div class="empty">No usable quota windows.</div>';
+  const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="magnitude-local"?"Magnitude · local model availability":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
+  $("quota-windows").innerHTML=q.windows.map(w=>'<div class="window"><div class="window-label"><span>'+esc(w.label)+'</span><strong>'+esc(w.remaining)+'%</strong></div><div class="track"><div class="fill '+(w.remaining<=10?"danger":w.remaining<=40?"warn":"")+'" style="width:'+Math.min(100,Math.max(0,Number(w.remaining)))+'%"></div></div><div class="reset-label">'+esc(remainingLabel(w))+'</div></div>').join("")||(q.source==="magnitude-local"?'<div class="empty">Local inference has no Codex account quota. One worker at a time.</div>':'<div class="empty">No usable quota windows.</div>');
   const wait=data.quota_wait;
   const reset=wait?.expected_reset_at?" · Expected reset: "+new Date(wait.expected_reset_at*1000).toLocaleString():" · Reset time unavailable";
   $("policy").textContent=(q.error?q.error+" · ":"")+(wait?"Waiting for quota: "+wait.reason+reset:data.dispatch.reason);$("policy").classList.toggle("warn",data.dispatch.limit===0||data.dispatch.conservative);
@@ -228,32 +228,86 @@ $("review-actions").onclick=e=>{
   if(!["approve","integrate_verified","retry","cancel","dispatch","decision","continue_review"].includes(action))return;
   $("task-details").querySelector('[data-action="'+action+'"]')?.click();
 };
-// Local Markdown links stay inside the task worktree and open in the viewer.
-let linkedTaskId=null, linkedHistory=[];
-function renderLinkedDocument(documentData){
-  const path=documentData.path;
-  $("document-dialog-path").textContent=path;
-  ExcudeRender.markdown($("linked-document"),documentData.markdown);
-  $("document-back").hidden=linkedHistory.length<2;
-  $("document-dialog").scrollTop=0;
+// Resolve local references in the task viewer instead of navigating the browser.
+let linkedTaskId=null, linkedHistory=[], linkedRequest=0;
+function localFileReference(href){
+  let raw=href, fragment="";
+  // Markdown generators sometimes emit absolute links to the dashboard origin.
+  try {
+    if(/^https?:\/\//i.test(raw)){
+      const url=new URL(raw);
+      if(url.origin!==window.location.origin)return null;
+      raw=url.pathname+url.search+url.hash;
+    } else if(/^[a-z][a-z0-9+.-]*:/i.test(raw)||raw.startsWith("//"))return null;
+    const hash=raw.indexOf("#");
+    if(hash>=0){fragment=decodeURIComponent(raw.slice(hash+1));raw=raw.slice(0,hash);}
+    raw=decodeURIComponent(raw.split("?")[0]);
+  }catch{return null;}
+  let line=0,end=0;
+  const suffix=raw.match(/:(\d+)(?::\d+)?(?:-(\d+))?$/);
+  if(suffix){line=Number(suffix[1]);end=Number(suffix[2]||line);raw=raw.slice(0,-suffix[0].length);}
+  const anchor=fragment.match(/^L(\d+)(?:-L?(\d+))?$/i);
+  if(anchor){line=Number(anchor[1]);end=Number(anchor[2]||line);}
+  if(!/\.(md|rs|py|js|cjs|mjs|ts|tsx|jsx|c|h|cpp|hpp|go|java|swift|sh|toml|json|yaml|yml|css|html)$/i.test(raw))return null;
+  if(!Number.isSafeInteger(line)||line<1){line=0;end=0;}
+  return {path:raw,line,end:Number.isSafeInteger(end)&&end>=line?end:line,fragment:anchor?"":fragment};
 }
-async function openLinkedDocument(taskId,path,from){
-  const dialog=$("document-dialog");
+function renderLinkedDocument(documentData){
+  const {path,content,kind,line,end,fragment}=documentData;
+  const article=$("linked-document"), markdown=kind==="markdown";
+  $("document-dialog-path").textContent=path+(line?":"+line:"");
+  $("document-view-controls").hidden=!markdown;
+  $("document-rendered").hidden=!markdown;
+  function showSource(){
+    const row=ExcudeRender.source(article,content,line,end);
+    if(row)row.scrollIntoView?.({block:"center"});
+    $("document-source").setAttribute("aria-pressed","true");
+    $("document-rendered").setAttribute("aria-pressed","false");
+  }
+  function showMarkdown(){
+    article.className="markdown-body";
+    ExcudeRender.markdown(article,content,line,end);
+    article.querySelector(".markdown-line-marker")?.scrollIntoView?.({block:"center"});
+    $("document-source").setAttribute("aria-pressed","false");
+    $("document-rendered").setAttribute("aria-pressed","true");
+    if(fragment){
+      const slug=s=>s.toLowerCase().trim().replace(/[^\p{L}\p{N} _-]/gu,"").replace(/\s+/g,"-");
+      [...article.querySelectorAll("h1,h2,h3,h4,h5,h6")].find(h=>slug(h.textContent)===fragment)?.scrollIntoView?.();
+    }
+  }
+  $("document-source").onclick=showSource;
+  $("document-rendered").onclick=showMarkdown;
+  $("document-dialog").scrollTop=0;
+  if(!markdown)showSource();else showMarkdown();
+  const details=$("linked-diff-details");
+  details.hidden=false;
+  details.open=!!line&&!!documentData.patch;
+  $("linked-diff-status").textContent=!documentData.diff_available?"Git comparison unavailable.":documentData.patch?"Compared with the task's merge base with main.":"No changes in this file against the task merge base.";
+  if(documentData.patch)ExcudeRender.patch($("linked-diff"),documentData.patch,documentData.truncated);
+  else $("linked-diff").replaceChildren();
+  $("document-back").hidden=linkedHistory.length<2;
+}
+async function openLinkedDocument(taskId,reference,from){
+  const dialog=$("document-dialog"), request=++linkedRequest;
   if(!dialog.open){
     linkedTaskId=taskId;linkedHistory=[];
     dialog.showModal();
   }
-  $("document-dialog-path").textContent=path;
+  $("document-dialog-path").textContent=reference.path;
+  $("linked-document").className="markdown-body";
   $("linked-document").textContent="Loading document…";
+  $("document-view-controls").hidden=true;
+  $("linked-diff-details").hidden=true;
   try{
-    const params=new URLSearchParams({path});
+    const params=new URLSearchParams({path:reference.path});
     if(from)params.set("from",from);
     const result=await api("/api/tasks/"+taskId+"/file?"+params.toString());
-    if(!dialog.open||linkedTaskId!==taskId)return;
-    linkedHistory.push(result);
-    renderLinkedDocument(result);
+    if(!dialog.open||linkedTaskId!==taskId||request!==linkedRequest)return;
+    const entry={...result,line:reference.line,end:reference.end,fragment:reference.fragment};
+    linkedHistory.push(entry);
+    renderLinkedDocument(entry);
   }catch(error){
-    if(dialog.open)$("linked-document").textContent="Could not open document. "+error.message;
+    if(dialog.open&&request===linkedRequest)$("linked-document").textContent="Could not open document. "+error.message;
   }
 }
 document.addEventListener("click",event=>{
@@ -261,26 +315,25 @@ document.addEventListener("click",event=>{
   if(!link||!link.closest(".markdown-body")||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
   const href=link.getAttribute("href")||"";
   if(href.startsWith("#")){
-    link.removeAttribute("target");
+    const anchor=href.match(/^#L(\d+)(?:-L?(\d+))?$/i);
+    const current=linkedHistory.at(-1);
+    if(anchor&&link.closest("#document-dialog")&&current&&linkedTaskId!==null){
+      event.preventDefault();
+      void openLinkedDocument(linkedTaskId,{path:current.path,line:Number(anchor[1]),end:Number(anchor[2]||anchor[1]),fragment:""});
+    }else link.removeAttribute("target");
     return;
   }
-  // HTTP links are external. Absolute and relative filesystem paths are
-  // resolved by the server against the selected task, never by the browser.
-  if(/^[a-z][a-z0-9+.-]*:/i.test(href)||href.startsWith("//"))return;
-  const raw=href.split(/[?#]/,1)[0];
-  let path;
-  try{path=decodeURIComponent(raw);}catch{return;}
-  if(!/\.md$/i.test(path))return;
+  const reference=localFileReference(href);
   const taskId=link.closest("#document-dialog")?linkedTaskId:selected;
-  if(taskId===null)return;
+  if(!reference||taskId===null)return;
   event.preventDefault();
   const from=link.closest("#document-dialog")?linkedHistory.at(-1)?.path:undefined;
-  void openLinkedDocument(taskId,path,from);
+  void openLinkedDocument(taskId,reference,from);
 });
 $("close-document").onclick=()=>$("document-dialog").close();
-$("document-dialog").addEventListener("close",()=>{linkedTaskId=null;linkedHistory=[];});
+$("document-dialog").addEventListener("close",()=>{linkedTaskId=null;linkedHistory=[];linkedRequest++;});
 $("document-back").onclick=()=>{
-  if(linkedHistory.length>1){linkedHistory.pop();renderLinkedDocument(linkedHistory.at(-1));}
+  if(linkedHistory.length>1){linkedRequest++;linkedHistory.pop();renderLinkedDocument(linkedHistory.at(-1));}
 };
 function roundLabel(run,index){
   if(run.id==="current")return "Current evidence";
@@ -600,4 +653,25 @@ $("lesson-form").onsubmit=async e=>{
     form.hidden=true;await loadLessons();notice("Lesson saved");
   }catch(error){$("lesson-error").textContent=error.message;}finally{button.disabled=false;}
 };
+// Native dialogs retarget backdrop clicks to the dialog element. Require the
+// press and release to be outside so dragging out of a dialog stays safe.
+for(const dialog of document.querySelectorAll("dialog")){
+  let pressedOutside=false;
+  const outside=event=>{
+    if(event.target!==dialog)return false;
+    const rect=dialog.getBoundingClientRect();
+    return event.clientX<rect.left||event.clientX>rect.right||
+      event.clientY<rect.top||event.clientY>rect.bottom;
+  };
+  dialog.addEventListener("pointerdown",event=>{
+    pressedOutside=event.button===0&&outside(event);
+  });
+  dialog.addEventListener("pointercancel",()=>{pressedOutside=false;});
+  dialog.addEventListener("click",event=>{
+    const dismiss=pressedOutside&&event.button===0&&outside(event);
+    pressedOutside=false;
+    if(dismiss&&dialog.open)dialog.close();
+  });
+  dialog.addEventListener("close",()=>{pressedOutside=false;});
+}
 refresh();setInterval(refresh,1500);

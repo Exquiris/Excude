@@ -4,6 +4,11 @@ Notable changes to Excude are recorded here.
 
 ## Unreleased
 
+### Fixed
+- Render Markdown line references with a source-line marker on the corresponding rendered block.
+- Dismiss dashboard dialogs by clicking the backdrop. Clicking inside or dragging out of a dialog keeps it open.
+- Open task source and Markdown line references in the document viewer, with numbered lines and expandable file diffs. Completed tasks can read their saved Git branch after worktree cleanup.
+
 ## 0.0.1 — 2026-12-28
 
 ### Fixed

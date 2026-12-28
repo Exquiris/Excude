@@ -1135,7 +1135,13 @@ async fn task_file(
     local_mutation(&headers, app.cfg.server.port)?;
     let task = app.db.get(id)?;
     Ok(Json(
-        workspace::read_document(&task, &query.path, query.from.as_deref()).await?,
+        workspace::read_task_document(
+            &app.cfg.project.repo,
+            &task,
+            &query.path,
+            query.from.as_deref(),
+        )
+        .await?,
     ))
 }
 async fn task_documents(

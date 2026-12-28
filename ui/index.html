@@ -183,7 +183,16 @@
       <button type="button" id="close-document" class="secondary" aria-label="Close document">Close</button>
     </div>
     <button type="button" id="document-back" class="secondary small" hidden>Back</button>
+    <div id="document-view-controls" class="document-toolbar" hidden>
+      <button type="button" id="document-rendered" class="secondary small">Rendered Markdown</button>
+      <button type="button" id="document-source" class="secondary small">Source lines</button>
+    </div>
     <article id="linked-document" class="markdown-body"></article>
+    <details id="linked-diff-details" hidden>
+      <summary>Changes in this file</summary>
+      <p id="linked-diff-status" class="document-caption"></p>
+      <div id="linked-diff" class="patch-view"></div>
+    </details>
   </dialog>
 
   <dialog id="lessons-dialog" aria-labelledby="lessons-heading">

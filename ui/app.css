@@ -253,3 +253,13 @@
 #budget-form label { margin:0; display:flex; align-items:center; justify-content:space-between; gap:8px; }
 #budget-form input { width:75px; padding:6px 8px; }
 #budget-source { margin-top:10px; }
+#document-view-controls:not([hidden]) { display:flex; margin:10px 0; }
+#linked-document.source-lines { overflow:auto; padding:12px 0; background:var(--panel-2); border:1px solid var(--line); border-radius:8px; }
+.source-line { display:flex; min-width:max-content; font:13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.source-line > span { min-width:4.5em; padding:0 12px; text-align:right; color:#91a5b5; user-select:none; }
+.source-line code { white-space:pre; padding-right:16px; }
+.source-line.focused { background:#304b60; border-left:3px solid #85c7f5; }
+#linked-diff-details:not([hidden]) { margin-top:16px; }
+#linked-diff-details > summary { cursor:pointer; font-weight:600; }
+.markdown-line-marker { display:inline-flex; align-items:center; margin:12px 0 4px; padding:3px 9px; border:1px solid #527f9e; border-radius:5px; background:#253e51; color:#c5e7ff; font:600 12px/1.5 ui-monospace,monospace; }
+.markdown-line-target { border-left:3px solid #85c7f5; padding-left:12px; background:rgba(103,170,220,.08); }

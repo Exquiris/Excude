@@ -26,3 +26,11 @@ test("patch lines preserve code as text and show old and new numbers", () => {
   assert.equal(main.querySelector(".added code").textContent, "+<script>bad</script>");
   assert.equal(main.querySelector("script"), null);
 });
+
+test("Markdown line references highlight the rendered block safely", () => {
+  const main = page();
+  markdown(main, "# Intro\n\nFirst line\nsecond line with **bold**\n\n<script>alert(1)</script>\n", 4);
+  assert.equal(main.querySelector(".markdown-line-marker").textContent, "Source line 4");
+  assert.equal(main.querySelector(".markdown-line-target strong").textContent, "bold");
+  assert.equal(main.querySelector("script"), null);
+});

@@ -195,7 +195,7 @@ test("review inspector displays documents and a structured patch", async () => {
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event("close")); };
   window.fetch = async url => ({ ok: true, json: async () => url.includes("/file?")
-    ? { path: "scene/ASSETS.md", markdown: "# Asset notes\n\n[more](other.md)" }
+    ? { path: "scene/ASSETS.md", kind: "markdown", content: "# Asset notes\n\n[more](other.md)" }
     : responses[url] || [] });
   for (const file of ["vendor/marked.umd.js", "vendor/purify.min.js", "render.js", "app.js"]) {
     window.eval(read(file));
@@ -343,5 +343,52 @@ test("merge conflicts offer agent resolution without blocking task inspection", 
   assert.match(details.querySelector('[data-action="retry"]').textContent,/Ask agent to resolve conflicts/);
   assert.equal(details.querySelector('[data-action="retry"]').disabled,false);
   assert.ok(details.querySelector('[data-action="approve"]'));
+  dom.window.close();
+});
+
+test("local source references open numbered lines and expandable file changes", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://127.0.0.1:8797/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  const vm=require("node:vm"), context=dom.getInternalVMContext(), run=code=>vm.runInContext(code,context);
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])run(read(file));
+  await new Promise(resolve=>setImmediate(resolve));
+  const parsed=run('localFileReference("http://127.0.0.1:8797/Users/me/task-12/src/scoped.rs:148")');
+  assert.equal(parsed.path,"/Users/me/task-12/src/scoped.rs");
+  assert.equal(parsed.line,148);
+  assert.equal(run('localFileReference("https://example.com/file.rs")'),null);
+  assert.equal(run('localFileReference("docs/a.md#L2-L3").end'),3);
+  run('linkedHistory=[];renderLinkedDocument({path:"src/a.rs",kind:"source",content:"one\\ntwo\\nthree",line:2,end:2,diff_available:true,patch:"diff --git a/src/a.rs b/src/a.rs\\n@@ -1 +1 @@\\n-old\\n+two"})');
+  assert.equal(window.document.querySelector(".source-line.focused span").textContent,"2");
+  assert.equal(window.document.querySelector("#linked-diff-details").open,true);
+  assert.equal(window.document.querySelector("#linked-diff .added code").textContent,"+two");
+  run('renderLinkedDocument({path:"docs/a.md",kind:"markdown",content:"# Title\\ntext",line:2,end:2,diff_available:false})');
+  assert.equal(window.document.querySelector("#linked-document h1").textContent,"Title");
+  assert.equal(window.document.querySelector(".markdown-line-marker").textContent,"Source line 2");
+  window.document.querySelector("#document-source").click();
+  assert.equal(window.document.querySelector(".source-line.focused span").textContent,"2");
+  window.document.querySelector("#document-rendered").click();
+  assert.equal(window.document.querySelector("#linked-document h1").textContent,"Title");
+  dom.window.close();
+});
+
+test("dashboard dialogs dismiss only on a backdrop click", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;window.structuredClone=structuredClone;
+  window.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new window.Event("close"));};
+  for(const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"])window.eval(read(file));
+  await new Promise(resolve=>setImmediate(resolve));
+  for(const dialog of window.document.querySelectorAll("dialog")){
+    dialog.getBoundingClientRect=()=>({left:100,right:400,top:100,bottom:400});
+    dialog.open=true;
+    const send=(type,x,y,target=dialog)=>target.dispatchEvent(new window.MouseEvent(type,{bubbles:true,button:0,clientX:x,clientY:y}));
+    send("pointerdown",150,150);send("click",150,150);
+    assert.equal(dialog.open,true,"inside padding stays open");
+    send("pointerdown",150,150);send("click",50,50);
+    assert.equal(dialog.open,true,"dragging outside stays open");
+    send("pointerdown",50,50);send("click",50,50);
+    assert.equal(dialog.open,false,"backdrop closes");
+  }
   dom.window.close();
 });
