@@ -4,6 +4,9 @@ Notable changes to Excude are recorded here.
 
 ## Unreleased
 
+### Added
+- Add a visible status tracker for the recovery and lesson workstreams.
+
 ### Fixed
 - Render Markdown line references with a source-line marker on the corresponding rendered block.
 - Dismiss dashboard dialogs by clicking the backdrop. Clicking inside or dragging out of a dialog keeps it open.
@@ -15,7 +18,6 @@ Notable changes to Excude are recorded here.
 - Route staged merge conflicts to agent rework with the latest `main` changes in the task worktree. Keep the dashboard available and reject unresolved conflict markers before integration.
 - Run integrated and on-demand verification in disposable checkouts, with browser evidence outside tracked files, so verification cannot dirty `main` and block later approvals.
 
-### Added
 - Add bounded, mock-only objective contracts, task proposals, scheduling controls, message views and fixed-plan import with transactional validation.
 - Add security execution manifests, read-only objective preflight, synthetic evidence binding and bounded artifact-return validation. Live objective execution remains blocked pending a reviewed authority and containment boundary.
 - Add synthetic lab lifecycle, protected approval interface checks, evidence retention, qualification verification and a read-only lab dashboard. These checks do not authorize live dispatch.
