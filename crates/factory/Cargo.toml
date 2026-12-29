@@ -1,8 +1,9 @@
 [package]
 name = "software-factory"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 license.workspace = true
+autobins = false
 
 [dependencies]
 anyhow = "1"
@@ -16,3 +17,12 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tower = { version = "0.5", features = ["util"] }
+serde-saphyr = "1.0.0"
+
+[[bin]]
+name = "software-factory"
+path = "src/main.rs"
+
+[[bin]]
+name = "excude"
+path = "src/main.rs"

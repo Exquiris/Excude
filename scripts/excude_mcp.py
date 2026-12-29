@@ -16,6 +16,15 @@ ID = {"type": "integer", "minimum": 1, "description": "Excude task ID"}
 CONFIRM = {"type": "boolean", "description": "Must be true after the operator explicitly requests this action"}
 TEXT = {"type": "string"}
 TOOLS = [
+    ("list_registered_projects", "Read registered project identities and availability. Does not select or mutate a project.", schema()),
+    ("draft_objective", "Draft a profile-validated static template from a natural-language prompt. Drafting does not submit, approve, or dispatch an objective.",
+     schema({"project": TEXT, "prompt": TEXT, "title": TEXT, "max_workers": {"type": "integer", "minimum": 1}, "max_followups": {"type": "integer", "minimum": 0}, "max_depth": {"type": "integer", "minimum": 0}}, ["project", "prompt"])),
+    ("inspect_objective_draft", "Return the specification, task graph, validation, and blockers from a draft. Does not submit or approve it.",
+     schema({"draft": {"type": "object"}}, ["draft"])),
+    ("submit_objective", "Submit a previously reviewed and explicitly approved plan to the specified project. Factory validation runs again; the objective is stored paused and is not dispatched.",
+     schema({"project": TEXT, "plan": {"type": "object"}, "approved": CONFIRM}, ["project", "plan", "approved"])),
+    ("objective_progress", "Read objective status and task graph for one explicitly selected registered project.",
+     schema({"project": TEXT, "objective_id": {"type": "integer", "minimum": 1}}, ["project", "objective_id"])),
     ("factory_status", "Read dispatch state, task list and quota.", schema()),
     ("list_lessons", "Read structured lessons, status, evidence and usage feedback.", schema()),
     ("task_details", "Read a task, its events, documents, messages and verification results.",
@@ -41,10 +50,10 @@ class Bridge:
         self.base = f"http://127.0.0.1:{port}"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def request(self, path, body=None):
+    def request(self, path, body=None, project_id=None):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data,
-                                     headers={"Content-Type": "application/json"} if data else {})
+                                     headers={"Content-Type": "application/json", **({"X-Excude-Project": str(project_id)} if project_id else {})} if data or project_id else {})
         try:
             with self.opener.open(req, timeout=7200 if path.endswith("/verifications") else 60) as response:
                 return json.load(response)
@@ -62,6 +71,28 @@ class Bridge:
             raise ValueError("Unexpected or missing arguments")
         if "task_id" in args and (type(args["task_id"]) is not int or args["task_id"] < 1):
             raise ValueError("task_id must be a positive integer")
+        if name == "list_registered_projects":
+            overview = self.request("/api/factory")
+            return {"projects": overview.get("projects", []), "status": "ok"}
+        if name in ("draft_objective", "submit_objective", "objective_progress"):
+            project_id = self.resolve_project(args.get("project"))
+            if name == "draft_objective":
+                payload = {key: args[key] for key in ("prompt", "title", "max_workers", "max_followups", "max_depth") if key in args}
+                result = self.request("/api/objectives/draft", payload, project_id)
+                return {"project_id": project_id, "status": "draft", **result}
+            if name == "submit_objective":
+                if args.get("approved") is not True:
+                    return {"project_id": project_id, "status": "blocked", "blockers": ["Explicit approval of this specification is required"]}
+                result = self.request("/api/objectives/import-plan", args["plan"], project_id)
+                return {"project_id": project_id, "objective_id": result.get("id"), "status": "paused", "validation": {"valid": True, "reused": result.get("reused", False)}, "blockers": []}
+            objectives = self.request("/api/objectives", project_id=project_id)
+            item = next((objective for objective in objectives.get("objectives", []) if objective.get("id") == args["objective_id"]), None)
+            if item is None:
+                return {"project_id": project_id, "objective_id": args["objective_id"], "status": "not_found", "blockers": ["Objective not found in selected project"]}
+            return {"project_id": project_id, "objective_id": args["objective_id"], "status": item.get("status"), "objective": item, "blockers": []}
+        if name == "inspect_objective_draft":
+            draft = args["draft"]
+            return {"project": draft.get("project"), "specification": draft.get("specification"), "task_graph": draft.get("plan", {}).get("tasks", []), "validation": draft.get("validation"), "blockers": draft.get("validation", {}).get("blockers", [])}
         if "confirm" in spec["required"] and args.get("confirm") is not True:
             raise ValueError("Explicit operator confirmation is required")
         task = f"/api/tasks/{args.get('task_id', 0)}"
@@ -92,6 +123,20 @@ class Bridge:
             return self.request(task + "/verifications", {"confirm": True})
         raise ValueError("Unknown tool")
 
+    def resolve_project(self, selector):
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("An explicit registered project ID or name is required")
+        projects = self.request("/api/factory").get("projects", [])
+        matches = [project for project in projects if str(project.get("id")) == selector or project.get("name", "").casefold() == selector.casefold()]
+        if not matches:
+            raise ValueError(f"No registered project matches '{selector}'")
+        if len(matches) != 1:
+            raise ValueError(f"Project name '{selector}' is ambiguous; use a numeric ID")
+        project = matches[0]
+        if not project.get("available") or project.get("archived"):
+            raise ValueError(f"Project '{selector}' is unavailable or archived")
+        return project["id"]
+
 
 def handle(bridge, request):
     if "id" not in request:
@@ -114,7 +159,8 @@ def handle(bridge, request):
             value = bridge.call(params.get("name"), params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
         except (ValueError, OSError, KeyError, TypeError) as error:
-            result = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+            arguments = params.get("arguments") or {}
+            result = {"isError": True, "content": [{"type": "text", "text": json.dumps({"project": arguments.get("project"), "status": "error", "validation": {"valid": False}, "blockers": [str(error)]}, ensure_ascii=False)}]}
     else:
         return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found"}}
     return {"jsonrpc": "2.0", "id": ident, "result": result}

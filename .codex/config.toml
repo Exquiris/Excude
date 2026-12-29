@@ -14,3 +14,18 @@ approval_mode = "auto"
 
 [mcp_servers.excude.tools.list_lessons]
 approval_mode = "auto"
+
+[mcp_servers.excude.tools.list_registered_projects]
+approval_mode = "auto"
+
+[mcp_servers.excude.tools.draft_objective]
+approval_mode = "prompt"
+
+[mcp_servers.excude.tools.inspect_objective_draft]
+approval_mode = "auto"
+
+[mcp_servers.excude.tools.submit_objective]
+approval_mode = "prompt"
+
+[mcp_servers.excude.tools.objective_progress]
+approval_mode = "auto"

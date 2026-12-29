@@ -78,9 +78,9 @@ workers overlap. Security reviews are model-based and supplement configured
 host gates. Worktrees do not provide hostile-code containment.
 
 Open **Objectives → Draft a collaborative objective** to prepare an editable
-plan. Pause dispatch before importing it, then resume the objective and
-factory when ready. The final task needs an unconditional configured host
-gate. See [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md) for
+plan. Import stores the objective paused without changing factory dispatch;
+resume that objective and factory when ready. The final task needs an
+unconditional configured host gate. See [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md) for
 limits and recovery details.
 
 ## Try the UI right now (no setup)
@@ -138,6 +138,20 @@ To start with no project registered, use:
 cargo run -p software-factory -- --config config/local.toml --live --factory-only
 ```
 
+With the installed CLI, the equivalent live overview command is:
+
+```bash
+excude overview start --config config/local.toml --live
+```
+
+The CLI defaults to `config/factory.toml`, which is intentionally mock mode.
+`--live` does not change a config from mock to Codex: copy the template to
+`config/local.toml`, set `provider.mode = "codex"`, then pass both that config
+and `--live`. The overview starts paused and does not dispatch until the
+operator resumes it. The factory config remains TOML; `~/.excude/config.yaml`
+only points the CLI to the selected factory checkout and TOML file. Use
+`excude config init` and `excude config set` to manage that global selection.
+
 Open `http://127.0.0.1:8787/` and enter each project root. Excude looks for
 `.excude/factory.toml`, then `config/factory.toml`; if neither exists, it
 materializes a config from the factory defaults under `.factory/`. Each live
@@ -191,7 +205,88 @@ Select a queued task and choose **Dispatch this task** to start that task alone.
 
 The repository includes a local stdio MCP bridge in `scripts/excude_mcp.py` and a project configuration in `.codex/config.toml`. Open this repository as a trusted Codex project and start a new session. The bridge connects to the dashboard at `127.0.0.1:8787`. It does not start the factory itself. Use `codex mcp list` to check whether the server is registered.
 
-The bridge can read factory status and task evidence, post task messages, pause or resume dispatch, dispatch an eligible task, request rework, and run configured host verification. Changes require an explicit operator instruction and confirmation in the tool call. Resuming dispatch can start queued workers and consume allowance. The bridge deliberately has no merge or approval tool. Use the dashboard to approve and integrate reviewed work.
+The bridge retains its task and dispatch tools and adds `list_registered_projects`, `draft_objective`, `inspect_objective_draft`, `submit_objective` and `objective_progress`. Objective calls resolve a project explicitly and send the project ID in `X-Excude-Project`; an ambiguous project name is rejected. Drafting does not submit or dispatch. Submission requires `approved: true`, revalidates the plan against the selected profile, stores it paused and is idempotent for an identical plan digest. It does not resume factory dispatch or approve integration. Resuming dispatch can start queued workers and consume allowance. The bridge deliberately has no merge, policy-change, shell-execution or approval tool.
+
+The existing supported planner path prepares single-task feature briefs; it does not generate multi-task objective plans. Until that integration exists, `draft_objective` and the CLI clearly label a deterministic static template fallback. It builds two broadly scoped independent implementation tasks and a final verification task from the prompt. Review and refine that graph before approving it. The selected profile must supply allowed roles and every mandatory verification gate; invalid drafts expose blockers and cannot be submitted.
+
+### Create a collaborative objective from Codex or a terminal
+
+Start the multi-project overview from the factory checkout. This command does not start live workers:
+
+```sh
+cargo run -p software-factory -- --factory-only
+```
+
+Register the bridge with Codex CLI in another trusted Codex project (use the absolute path to this checkout):
+
+```sh
+codex mcp add excude -- python3 /path/to/software-factory/scripts/excude_mcp.py
+codex mcp list
+```
+
+For the checkout's project-scoped MCP configuration, open it as a trusted Codex project and start a new session. The bridge connects to the running overview at `127.0.0.1:8787`.
+
+Install the bundled `excude` skill for Codex CLI and Desktop using the native command:
+
+```sh
+excude skill install --user
+```
+
+Alternatively, install it for only the current Codex project at `.agents/skills/excude` with `excude skill install --project`. Start a new Codex session and invoke `$excude Build the standalone Arx session API with versioned events and cancellation.` The skill lists registered projects, drafts and shows the specification and graph, then asks for approval before calling `submit_objective`. Approval of the spec submits the objective paused; it does not start agents.
+
+Install the named native CLI from the factory checkout:
+
+```sh
+cargo install --path crates/factory --bin excude --locked
+```
+
+The CLI uses the existing Rust orchestration code and the running loopback overview API:
+
+```sh
+excude config init --factory-root "$PWD" --factory-config config/local.toml
+excude config show
+excude overview start --live
+excude projects list
+excude objective create "Build the standalone Arx session API with versioned events and cancellation." --project Arx
+```
+
+`config init` creates `~/.excude/config.yaml` as a pointer to the existing factory checkout and local TOML file. If `config/local.toml` exists under the selected factory root, it is picked automatically; otherwise it uses `config/factory.toml`. With this global config present, the CLI uses that checkout from any working directory. `config set factory-config config/local.toml` switches the selected local config; `config set factory-root PATH` changes the checkout. `--config PATH` on a command explicitly bypasses the global selection for that command. The global YAML file stores paths only; provider, project, profile and budget settings remain in the selected local TOML config.
+
+`overview start` runs the factory-only multi-project overview in the foreground. `--live` is required to use live Codex mode, and the selected TOML must already have `provider.mode = "codex"`; dispatch still starts paused. Register projects through the dashboard, then `projects list` to get their IDs and profiles. If the local API cannot be reached, `projects list` reads the SQLite registry read-only and reports `factory_unreachable` (the profile and repository are unavailable offline). This fallback does not initialize a registry; start the overview once if no registry exists yet. Task and objective operations still require the running API. Objective creation resolves the selected project explicitly, displays the static fallback specification and asks for the exact word `submit`. Use a numeric project ID if a name is ambiguous. To draft a detailed prompt from a file without submission:
+
+When starting with a non-default config, pass the same `--config PATH` to `projects list`, `task create`, and both objective commands so they connect to that config's API port.
+
+```sh
+excude objective create --prompt-file ./arx-objective.md --project Arx --dry-run --json
+```
+
+After reviewing that output, repeat the same prompt and options with `--submit` to create it paused. Other objective bounds are `--title`, `--max-workers`, `--max-followups` and `--max-depth`. Follow-up limits default to zero. Bounds and roles are checked against the selected project's profile.
+
+```sh
+excude objective create --prompt-file ./arx-objective.md --project Arx --submit --json
+```
+
+Excude already supports a fixed multi-task objective graph with dependencies and parallel ready tasks. To submit a deliberately decomposed graph, put the version 1 plan shape from [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md) in a file and use:
+
+```sh
+excude objective submit --project Arx --plan-file ./arx-plan.json
+```
+
+The factory validates the selected project repository, roles, dependency graph, attempt/worker/follow-up bounds, mandatory verification and the final convergence task before storing it paused. `objective create` currently uses a broad static fallback because the existing planner does not yet generate multi-task plans from prose.
+
+Create an ordinary task with required role and acceptance criteria. The command asks for confirmation because an unpaused factory can dispatch it as soon as it is submitted:
+
+```sh
+excude task create --project Arx --title "Document session cancellation" --role native --objective "Document the API cancellation behavior." --acceptance "The docs match the implemented API and configured checks pass." --priority 1
+```
+
+Use `--dry-run` to inspect the exact task request or `--submit` to confirm in a non-interactive terminal. Dependencies can be listed as comma-separated task IDs with `--depends-on 12,13`.
+
+Install the bundled skill from the factory checkout with `excude skill install --user`, or install it for the current project with `excude skill install --project`. An existing different skill file is preserved unless `--force` is supplied. Start a new Codex session after installation.
+
+Review the created objective in **Objectives** or ask `$excude check objective 19 in Arx`; the MCP status call is `objective_progress` with the project and objective ID. The objective remains paused until separately resumed. Final task review and integration still use the existing human approval path.
+
+If the command loses its connection while submitting, rerun the same command with the identical prompt and options. The factory keys fixed-plan imports by a canonical plan digest and returns the existing objective ID on a retry. If prompt or limits changed, inspect the Objectives list first instead of treating it as the same request. A failed or unavailable factory produces an error; restart or reconnect to the existing overview and retry.
 
 If using another trusted Codex project, register the bridge with `codex mcp add excude -- python3 /absolute/path/to/software-factory/scripts/excude_mcp.py`. Replace the path with your checkout. This adds a Codex configuration entry for that CLI installation. For a different local port, append `--port PORT` to the Python arguments and keep the dashboard on loopback.
 

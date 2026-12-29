@@ -249,4 +249,20 @@ mod tests {
         p.max_workers = 17;
         assert!(validate(&p, &c, &profile).is_err());
     }
+
+    #[test]
+    fn rejects_missing_mandatory_verification_and_followup_overflow() {
+        let (mut plan, config, mut profile) = fixture();
+        profile.required_verification_roles = vec!["native".into()];
+        assert!(validate(&plan, &config, &profile).is_err());
+
+        profile.required_verification_roles.clear();
+        plan.max_followups = 33;
+        plan.max_depth = 1;
+        assert!(validate(&plan, &config, &profile).is_err());
+
+        plan.max_followups = 2;
+        plan.max_depth = 0;
+        assert!(validate(&plan, &config, &profile).is_err());
+    }
 }

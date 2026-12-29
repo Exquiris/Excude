@@ -2,6 +2,13 @@
 
 Notable changes to Excude are recorded here.
 
+## 0.0.2 — 2026-12-29
+
+### Added
+- Add the project-pinned objective workflow and the named `excude` executable for overview startup, project listing, task creation, objective drafting or plan submission, and skill installation.
+- Add MCP tools for registered projects, objective drafting, draft inspection, paused submission and progress. Prompt drafts use a validated, clearly labelled static template until a supported multi-task planner is available; identical fixed-plan retries reuse the original objective.
+- Add a global `~/.excude/config.yaml` pointer and `excude config init/show/set` commands so the CLI can use an existing factory checkout and local TOML config from any working directory.
+
 ## Unreleased
 
 ### Added

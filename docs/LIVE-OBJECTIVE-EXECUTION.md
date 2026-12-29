@@ -56,8 +56,9 @@ The ordinary single-feature workflow does not yet create multi-task plans.
 For a starting plan, open Objectives and choose **Draft a collaborative
 objective**. Enter the objective, acceptance criteria and roles, then prepare
 the editable plan. Inspect it before importing. The generated plan contains
-an implementation task and a final verification task. Pause factory dispatch
-before import, then resume the imported objective and factory when ready.
+an implementation task and a final verification task. Import stores the
+objective paused and leaves factory-wide dispatch unchanged. Resume the
+objective and factory when ready.
 The final role must have an unconditional configured host gate. The allowed
 roles are those used in the plan, so add any intended specialist tasks to
 the plan before import.

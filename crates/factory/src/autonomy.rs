@@ -207,13 +207,6 @@ impl Db {
         let digest = crate::manifest::digest(&serde_json::to_vec(plan)?);
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
-        let paused: String =
-            tx.query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
-                r.get(0)
-            })?;
-        if paused != "true" {
-            bail!("pause factory dispatch before importing a fixed objective");
-        }
         let existing: Option<(i64, String)> = tx
             .query_row(
                 "SELECT objective_id,task_ids FROM objective_plan_imports WHERE digest=?1",
@@ -1141,8 +1134,6 @@ mod tests {
             ]
         });
         let plan: crate::objective_plan::Plan = serde_json::from_value(raw.clone()).unwrap();
-        assert!(db.import_mock_plan(&plan, &cfg, &profile).is_err());
-        db.set_paused(true).unwrap();
         let mut cyclic = raw.clone();
         cyclic["tasks"][0]["depends_on"] = json!(["verify"]);
         let cyclic = serde_json::from_value(cyclic).unwrap();
@@ -1160,10 +1151,15 @@ mod tests {
             db.objectives().unwrap()["objectives"][0]["status"],
             "paused"
         );
+        assert!(
+            !db.paused().unwrap(),
+            "objective submission must not change factory dispatch state"
+        );
         let again = db.import_mock_plan(&plan, &cfg, &profile).unwrap();
         assert_eq!(again["id"], id);
         assert_eq!(again["reused"], true);
         assert_eq!(db.list().unwrap().len(), 2);
+        db.set_paused(true).unwrap();
         db.objective_action(id, "resume", None).unwrap();
         assert!(!db.claim(build, "luna").unwrap());
         db.set_paused(false).unwrap();
