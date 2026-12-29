@@ -4,7 +4,7 @@ import argparse,json,os,pathlib,shutil,signal,socket,sqlite3,subprocess,tempfile
 from urllib.request import Request,urlopen
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--binary",type=pathlib.Path,default=ROOT/"target"/"debug"/"software-factory")
+parser.add_argument("--binary",type=pathlib.Path,default=ROOT/"target"/"debug"/"excude")
 args=parser.parse_args();binary=args.binary.resolve()
 with tempfile.TemporaryDirectory() as temp:
     root=pathlib.Path(temp)

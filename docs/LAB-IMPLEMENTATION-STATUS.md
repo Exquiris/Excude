@@ -14,10 +14,10 @@ Work currently happens in the Excude source checkout. No background implementati
 |---|---|---|
 | Manifest shape and bounds | Implemented, offline | [Manifest guide](LAB-MANIFEST-CHECK.md) |
 | Lifecycle and synthetic stop evidence | Implemented, synthetic | `cargo run --locked --offline -- --demo-lab-controller` |
-| Durable evidence storage and retention | Implemented, synthetic | `cargo test -p software-factory lab_evidence --locked --offline` |
+| Durable evidence storage and retention | Implemented, synthetic | `cargo test -p excude lab_evidence --locked --offline` |
 | Read-only VM adapter preflight | Implemented, report-only | `cargo run --locked --offline -- --check-vm-preflight` |
-| Protected approval interface and synthetic VM adapter contract | Implemented, synthetic contract only | `cargo test -p software-factory lab_authority --locked --offline` |
-| Qualification and cleanup verification | Implemented, synthetic report-only | `cargo test -p software-factory lab_qualification --locked --offline` |
+| Protected approval interface and synthetic VM adapter contract | Implemented, synthetic contract only | `cargo test -p excude lab_authority --locked --offline` |
+| Qualification and cleanup verification | Implemented, synthetic report-only | `cargo test -p excude lab_qualification --locked --offline` |
 | Read-only lab dashboard | Implemented, report-backed synthetic | `GET /api/lab/dashboard` and the Synthetic lab status panel |
 | Dashboard scheduling | Disabled | No lab dispatch route or control is connected |
 

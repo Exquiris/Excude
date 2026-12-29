@@ -1462,7 +1462,7 @@ fn install_skill_file(target: &Path, force: bool, content: &str) -> Result<()> {
     }
     std::fs::create_dir_all(target.parent().context("skill target has no parent")?)
         .with_context(|| format!("creating skill directory for {}", target.display()))?;
-    std::fs::write(&target, content)
+    std::fs::write(target, content)
         .with_context(|| format!("installing skill at {}", target.display()))?;
     Ok(())
 }
@@ -1790,6 +1790,7 @@ impl ObjectiveApi {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_project(
     root: PathBuf,
     path: PathBuf,

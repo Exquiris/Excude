@@ -38,6 +38,7 @@ Notable changes to Excude are recorded here.
 - Render Markdown line references with a source-line marker on the corresponding rendered block.
 - Dismiss dashboard dialogs by clicking the backdrop. Clicking inside or dragging out of a dialog keeps it open.
 - Open task source and Markdown line references in the document viewer, with numbered lines and expandable file diffs. Completed tasks can read their saved Git branch after worktree cleanup.
+- Package rename from `software-factory` to `excude`.
 
 ## 0.0.1 — 2026-12-28
 

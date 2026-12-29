@@ -34,10 +34,10 @@ def main():
         plan_path = directory / "plan.json"
         def check():
             plan_path.write_text(json.dumps(plan))
-            return subprocess.run([str(ROOT / "target/debug/software-factory"), "--config", str(config_path),
+            return subprocess.run([str(ROOT / "target/debug/excude"), "--config", str(config_path),
                                    "--check-objective-plan", str(plan_path)], cwd=ROOT,
                                   text=True, capture_output=True, check=False)
-        binary = ROOT / "target/debug/software-factory"
+        binary = ROOT / "target/debug/excude"
         for args in (["--verify-vm-executor"], [
             "--check-objective-plan", str(plan_path), "--verify-vm-executor", "--live",
         ]):

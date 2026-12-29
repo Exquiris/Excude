@@ -131,7 +131,7 @@ def main():
         config = config.replace("task_duration_ms = 2800", "task_duration_ms = 25")
         (root / "config" / "factory.toml").write_text(config)
         base = f"http://127.0.0.1:{port}"
-        with subprocess.Popen([ROOT / "target/debug/software-factory"], cwd=root) as process:
+        with subprocess.Popen([ROOT / "target/debug/excude"], cwd=root) as process:
             try:
                 deadline = time.monotonic() + 6
                 while True:

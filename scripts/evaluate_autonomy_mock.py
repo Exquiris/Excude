@@ -40,7 +40,7 @@ def main():
         path.write_text(config)
         with open(pathlib.Path(temp) / "server.log", "w+") as log:
             process = subprocess.Popen(
-                [str(ROOT / "target/debug/software-factory"), "--config", str(path)],
+                [str(ROOT / "target/debug/excude"), "--config", str(path)],
                 cwd=ROOT, stdout=log, stderr=log)
             try:
                 for _ in range(100):

@@ -103,7 +103,7 @@ From the repository root:
 cargo fmt --all
 cargo check --workspace
 cargo test --workspace
-cargo run -p software-factory
+cargo run -p excude
 ```
 
 Open **http://127.0.0.1:8787**. A demo task graph is seeded into the mock database on its first run. Queue tasks, inspect logs, approve a review, move the mock quota slider to experiment with conservation and pause/resume. Mock mode persists to `.factory/mock/factory.db`.
@@ -129,13 +129,13 @@ cd ../..
 4. Start the separate live database in paused state:
 
 ```bash
-cargo run -p software-factory -- --config config/local.toml --live
+cargo run -p excude -- --config config/local.toml --live
 ```
 
 To start with no project registered, use:
 
 ```bash
-cargo run -p software-factory -- --config config/local.toml --live --factory-only
+cargo run -p excude -- --config config/local.toml --live --factory-only
 ```
 
 With the installed CLI, the equivalent live overview command is:
@@ -214,13 +214,13 @@ The existing supported planner path prepares single-task feature briefs; it does
 Start the multi-project overview from the factory checkout. This command does not start live workers:
 
 ```sh
-cargo run -p software-factory -- --factory-only
+cargo run -p excude -- --factory-only
 ```
 
 Register the bridge with Codex CLI in another trusted Codex project (use the absolute path to this checkout):
 
 ```sh
-codex mcp add excude -- python3 /path/to/software-factory/scripts/excude_mcp.py
+codex mcp add excude -- python3 /path/to/excude/scripts/excude_mcp.py
 codex mcp list
 ```
 
@@ -288,7 +288,7 @@ Review the created objective in **Objectives** or ask `$excude check objective 1
 
 If the command loses its connection while submitting, rerun the same command with the identical prompt and options. The factory keys fixed-plan imports by a canonical plan digest and returns the existing objective ID on a retry. If prompt or limits changed, inspect the Objectives list first instead of treating it as the same request. A failed or unavailable factory produces an error; restart or reconnect to the existing overview and retry.
 
-If using another trusted Codex project, register the bridge with `codex mcp add excude -- python3 /absolute/path/to/software-factory/scripts/excude_mcp.py`. Replace the path with your checkout. This adds a Codex configuration entry for that CLI installation. For a different local port, append `--port PORT` to the Python arguments and keep the dashboard on loopback.
+If using another trusted Codex project, register the bridge with `codex mcp add excude -- python3 /absolute/path/to/excude/scripts/excude_mcp.py`. Replace the path with your checkout. This adds a Codex configuration entry for that CLI installation. For a different local port, append `--port PORT` to the Python arguments and keep the dashboard on loopback.
 
 This is a local Codex integration. Connecting the hosted ChatGPT app directly would require a separately secured remote integration. Do not expose the unauthenticated dashboard to the internet.
 

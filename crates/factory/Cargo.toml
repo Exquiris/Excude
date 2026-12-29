@@ -1,5 +1,5 @@
 [package]
-name = "software-factory"
+name = "excude"
 version = "0.0.2"
 edition.workspace = true
 license.workspace = true
@@ -21,9 +21,9 @@ tower = { version = "0.5", features = ["util"] }
 serde-saphyr = "1.0.0"
 
 [[bin]]
-name = "software-factory"
-path = "src/main.rs"
-
-[[bin]]
 name = "excude"
 path = "src/main.rs"
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"

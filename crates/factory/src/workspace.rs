@@ -826,7 +826,7 @@ pub async fn read_document(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
-                &base,
+                base,
                 "--",
                 &relative,
             ])
@@ -1061,8 +1061,10 @@ pub async fn prepare_conflict_resolution(
         prepare_integration(repo, state, task, db).await?;
         let main = repo_head(repo).await?;
         let result = git(&path, &["merge", "--no-commit", "--no-ff", &main]).await;
-        if result.is_err() && !merge_in_progress(&path).await? {
-            return Err(result.unwrap_err()).context("could not prepare task conflict resolution");
+        if let Err(error) = result {
+            if !merge_in_progress(&path).await? {
+                return Err(error).context("could not prepare task conflict resolution");
+            }
         }
     }
     let path = path.as_path();

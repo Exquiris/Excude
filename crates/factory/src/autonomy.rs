@@ -711,6 +711,7 @@ impl Db {
 
     /// Mock-only operator amendment. Historical versions and rejected proposals
     /// remain visible. Reconsideration is explicit and revalidates the proposal.
+    #[allow(clippy::too_many_arguments)]
     pub fn amend_objective(
         &self,
         id: i64,

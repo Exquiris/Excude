@@ -282,7 +282,7 @@ pub async fn probe(binary: &str) -> Result<Quota> {
             .context("cannot start Codex app-server")?;
         let mut stdin=child.stdin.take().context("missing app-server stdin")?;
         let mut lines=BufReader::new(child.stdout.take().context("missing app-server stdout")?).lines();
-        let init=json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"software-factory","title":"Software Factory","version":"0.1.0"}}});
+        let init=json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"excude","title":"Software Factory","version":"0.1.0"}}});
         stdin.write_all(format!("{init}\n").as_bytes()).await?;
         read_response(&mut lines,1).await?;
         stdin.write_all(b"{\"method\":\"initialized\"}\n").await?;

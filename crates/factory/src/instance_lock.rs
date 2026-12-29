@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-const FORMAT_MARKER: &str = "software-factory-lock-v2";
+const FORMAT_MARKER: &str = "excude-lock-v2";
 
 /// Holds an OS advisory lock for one factory state directory.
 ///
@@ -21,6 +21,7 @@ impl InstanceLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .with_context(|| format!("open factory lock {}", path.display()))?;
 
