@@ -38,10 +38,7 @@
       <article class="panel tasks-panel">
         <div class="section-header"><div><h2>Task queue</h2><p>Dispatch order follows priority and dependencies.</p></div><span class="count" id="task-count">0 tasks</span></div>
         <nav id="filters" aria-label="Filter tasks"><button class="active" data-filter="all">All</button><button data-filter="running">Running</button><button data-filter="queued">Queued</button><button data-filter="review">Review</button><button data-filter="issues">Issues</button><button data-filter="completed">Done</button></nav>
-        <div class="queue-sort"><label for="task-sort">Sort by</label>
-          <select id="task-sort"><option value="id">Task ID</option><option value="priority">Priority</option><option value="status">Status</option></select>
-        </div>
-        <div class="tasks-table-wrap" tabindex="0" aria-label="Scrollable task queue"><table><thead><tr><th>Task</th><th>Status</th><th>Model</th><th>Priority</th></tr></thead><tbody id="task-list"></tbody></table></div>
+        <div class="tasks-table-wrap" tabindex="0" aria-label="Scrollable task queue"><table><thead><tr><th aria-sort="ascending"><button class="sort-heading" type="button" data-sort="id">Task <span aria-hidden="true">↑</span></button></th><th aria-sort="none"><button class="sort-heading" type="button" data-sort="status">Status <span aria-hidden="true"></span></button></th><th aria-sort="none"><button class="sort-heading" type="button" data-sort="model">Model <span aria-hidden="true"></span></button></th><th aria-sort="none"><button class="sort-heading" type="button" data-sort="priority">Priority <span aria-hidden="true"></span></button></th></tr></thead><tbody id="task-list"></tbody></table></div>
         <div class="empty" id="empty" hidden>No tasks match this filter.</div>
       </article>
       <aside class="panel usage-panel">

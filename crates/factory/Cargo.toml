@@ -6,6 +6,7 @@ license.workspace = true
 autobins = false
 
 [dependencies]
+libc = "0.2"
 anyhow = "1"
 axum = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }

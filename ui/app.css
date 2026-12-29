@@ -115,8 +115,6 @@
 .command-content { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 14px; max-height: 55vh; overflow: auto; }
 #command-dialog { width: min(700px, 94vw); }
 
-.queue-sort { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: 0 20px 10px; color: var(--sub); font-size: 12px; }
-.queue-sort select { color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
 .tasks-table-wrap { max-height: clamp(260px, 42vh, 500px); overflow: auto; }
 .tasks-table-wrap thead th { position: sticky; top: 0; z-index: 1; }
 
@@ -285,6 +283,26 @@
 .factory-project-actions input, .factory-project-actions select { width: 68px; padding: 7px 8px; }
 .factory-project-actions .factory-open-project { display: inline-flex; align-items: center; justify-content: center; min-height: 37px; padding: 8px 12px; border: 1px solid transparent; border-radius: 7px; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 650; text-decoration: none; }
 .factory-project-actions .factory-open-project:hover { background: #e3fff4; }
+.sort-heading { display: inline-flex; align-items: center; gap: 5px; padding: 2px 0; border: 0; border-radius: 3px; background: transparent; color: inherit; font-size: inherit; font-weight: inherit; letter-spacing: inherit; text-transform: inherit; }
+.sort-heading:hover, .sort-heading:focus-visible { color: var(--text); }
+.sort-heading span { width: 9px; color: var(--green); }
+.factory-project-status { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.factory-status-badge { justify-self: start; display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 5px; color: var(--sub); font-size: 11px; font-weight: 650; }
+.factory-status-badge::before { width: 7px; height: 7px; border-radius: 50%; background: currentColor; content: ""; }
+.factory-status-badge.is-enabled { color: var(--green); border-color: #36594a; background: #1c342b; }
+.factory-status-badge.is-paused, .factory-status-badge.is-archived { color: var(--amber); border-color: #5b492c; background: #372c1d; }
+.factory-status-badge.is-blocked, .factory-status-badge.is-unavailable { color: var(--red); border-color: #68414e; background: #3c2630; }
+.factory-project-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.factory-project-metrics > div { min-width: 0; }
+.factory-project-metrics dt { color: var(--muted); font-size: 10px; }
+.factory-project-metrics dd { margin: 2px 0 0; color: var(--text); font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.factory-current-work { display: grid; gap: 6px; }
+.factory-current-work h3 { color: var(--sub); font-size: 11px; font-weight: 650; letter-spacing: .45px; text-transform: uppercase; }
+.factory-current-work ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.factory-current-work li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-top: 7px; border-top: 1px solid var(--line); }
+.factory-current-work li strong { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.factory-current-work li span, .factory-current-work > p { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+.factory-current-work > p { color: var(--sub); }
 .factory-panel, .factory-registration { min-width: 0; padding: 20px; }
 .factory-panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .factory-panel-heading span { color: var(--muted); font-size: 11px; text-align: right; }
@@ -331,6 +349,7 @@
   .factory-panel-heading { display: grid; gap: 2px; }
   .factory-panel-heading span { text-align: left; }
   .factory-project-actions { align-items: stretch; }
+  .factory-project-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }
   .factory-project-actions label { flex-basis: 100%; justify-content: space-between; margin-bottom: 2px; }
   .factory-project-actions button, .factory-project-actions .factory-open-project { flex: 1 1 auto; }
   .factory-registration form button { width: 100%; }

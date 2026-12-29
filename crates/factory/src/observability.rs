@@ -87,6 +87,133 @@ pub fn agent_stats(conn: &rusqlite::Connection, tasks: &[i64]) -> Result<AgentSt
     Ok(stats)
 }
 
+/// Token counts reported by completed Codex turns. Cached input and reasoning
+/// output are subsets of their respective totals, not additional tokens.
+#[derive(Default, Serialize)]
+pub struct TokenUsage {
+    pub reported_turns: usize,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct ObjectiveStats {
+    pub wall_seconds: i64,
+    pub approval_wait_seconds: i64,
+    pub approval_wait_active: bool,
+    pub review_calls: usize,
+    pub security_review_calls: usize,
+    pub correction_attempts: i64,
+    pub tokens: TokenUsage,
+}
+
+fn add_tokens(total: &mut Option<u64>, value: Option<u64>) {
+    if let Some(value) = value {
+        *total = Some(total.unwrap_or(0).saturating_add(value));
+    }
+}
+
+/// Project persisted lifecycle events without guessing missing historical
+/// transitions. Approval waits cover specification and final handoff decisions.
+pub fn objective_stats(
+    conn: &rusqlite::Connection,
+    id: i64,
+    created: i64,
+    status: &str,
+    tasks: &[i64],
+    agents: &AgentStats,
+) -> Result<ObjectiveStats> {
+    let now: i64 = conn.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let mut events = conn
+        .prepare("SELECT kind,created FROM objective_events WHERE objective_id=?1 ORDER BY id")?;
+    let mut wait_start = None;
+    let mut wait_seconds = 0;
+    let mut end = None;
+    for event in events.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (kind, at) = event?;
+        match kind.as_str() {
+            "spec_proposed" | "delivery_ready" | "verification_ready" => {
+                wait_start.get_or_insert(at.max(created));
+            }
+            "spec_approved" | "accepted" | "rejected" | "accept" | "reject" | "cancelled"
+            | "cancel" | "expired" => {
+                if let Some(start) = wait_start.take() {
+                    wait_seconds += (at - start).max(0);
+                }
+                if matches!(
+                    kind.as_str(),
+                    "accepted"
+                        | "rejected"
+                        | "accept"
+                        | "reject"
+                        | "cancelled"
+                        | "cancel"
+                        | "expired"
+                ) {
+                    end = Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    let terminal = matches!(status, "accepted" | "rejected" | "cancelled");
+    let finish = if terminal {
+        end.unwrap_or(created)
+    } else {
+        now
+    };
+    if let Some(start) = wait_start {
+        wait_seconds += (finish - start).max(0);
+    }
+    let mut tokens = TokenUsage::default();
+    let mut usage = conn.prepare(
+        "SELECT message FROM events WHERE task_id=?1 AND message LIKE 'Completed turn usage: %' ORDER BY id",
+    )?;
+    let mut attempts = conn.prepare("SELECT attempts FROM tasks WHERE id=?1")?;
+    let mut corrections = 0;
+    for task in tasks {
+        let count: i64 = attempts.query_row([task], |r| r.get(0))?;
+        corrections += (count - 1).max(0);
+        for message in usage.query_map([task], |r| r.get::<_, String>(0))? {
+            let message = message?;
+            let Some(raw) = message.strip_prefix("Completed turn usage: ") else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+                continue;
+            };
+            if !value.is_object() {
+                continue;
+            }
+            tokens.reported_turns += 1;
+            add_tokens(&mut tokens.input_tokens, value["input_tokens"].as_u64());
+            add_tokens(
+                &mut tokens.cached_input_tokens,
+                value["cached_input_tokens"].as_u64(),
+            );
+            add_tokens(&mut tokens.output_tokens, value["output_tokens"].as_u64());
+            add_tokens(
+                &mut tokens.reasoning_output_tokens,
+                value["reasoning_output_tokens"].as_u64(),
+            );
+        }
+    }
+    Ok(ObjectiveStats {
+        wall_seconds: (finish - created).max(0),
+        approval_wait_seconds: wait_seconds,
+        approval_wait_active: wait_start.is_some() && !terminal,
+        review_calls: agents.stages.get("reviewer").map_or(0, |s| s.calls),
+        security_review_calls: agents
+            .stages
+            .get("security-reviewer")
+            .map_or(0, |s| s.calls),
+        correction_attempts: corrections,
+        tokens,
+    })
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Activity {
     pub id: i64,

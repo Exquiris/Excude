@@ -401,3 +401,15 @@ the implemented protocol checks, failed native probe and remaining live blockers
 
 
 [Disposable VM qualification](docs/VM-QUALIFICATION.md) documents the synthetic-only Apple Virtualization lab and its limits.
+
+
+### Objective statistics
+
+The Objectives workspace shows elapsed wall time since creation, recorded time
+waiting for specification or final acceptance, correctness and security review
+calls, additional task attempts, and available Codex token totals. Combined
+agent time sums individual invocations and can exceed wall time when workers
+run in parallel. Cached input and reasoning output are subsets of their
+respective totals. Token totals include only completed turns that reported
+usage. Older or interrupted runs may have missing telemetry. Approval waits
+are calculated from recorded lifecycle events at one-second resolution.

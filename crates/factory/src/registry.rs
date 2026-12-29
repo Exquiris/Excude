@@ -376,6 +376,11 @@ impl Registry {
                 item["paused"] = json!(p.app.db.paused()?);
                 item["running"] = json!(count("running"));
                 item["pending"] = json!(count("queued"));
+                item["current_work"] = json!(tasks
+                    .iter()
+                    .filter(|task| task.status == "running")
+                    .map(|task| json!({"id":task.id,"title":task.title,"role":task.role}))
+                    .collect::<Vec<_>>());
                 item["decisions"] = json!(
                     count("review")
                         + p.app
@@ -1257,9 +1262,25 @@ mod tests {
         assert_eq!(saved_project.5.as_deref(), Some(root.to_str().unwrap()));
         assert_eq!(saved_project.6.as_deref(), Some("exquiris-observe-live"));
         let task = json!({"title":"Second only","role":"qa","objective":"Check","acceptance":"Pass","priority":1,"dependencies":[]});
-        call(&router, "/api/tasks", Some(id), Some(task)).await?;
+        let running_task = call(&router, "/api/tasks", Some(id), Some(task)).await?["id"]
+            .as_i64()
+            .unwrap();
         let second_task = json!({"title":"Second queued","role":"qa","objective":"Check","acceptance":"Pass","priority":1,"dependencies":[]});
         call(&router, "/api/tasks", Some(id), Some(second_task)).await?;
+        reg.projects
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .app
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status='running' WHERE id=?1",
+                [running_task],
+            )?;
         assert!(
             call(&router, "/api/dashboard", Some(1), None).await?["tasks"]
                 .as_array()
@@ -1276,6 +1297,28 @@ mod tests {
             .any(|task| task["title"] == "Existing project task"));
         let overview = call(&router, "/api/factory", None, None).await?;
         assert_eq!(overview["provider_mode"], "mock");
+        let visible_project = overview["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|project| project["id"] == id)
+            .unwrap();
+        assert_eq!(visible_project["current_work"][0]["title"], "Second only");
+        assert_eq!(visible_project["current_work"][0]["role"], "qa");
+        reg.projects
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .app
+            .db
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status='queued' WHERE id=?1",
+                [running_task],
+            )?;
         assert!(overview["activity"]
             .as_array()
             .unwrap()

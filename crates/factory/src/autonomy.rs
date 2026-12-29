@@ -968,11 +968,19 @@ impl Db {
             let running = tasks.iter().filter(|t| t["status"] == "running").count();
             let task_ids: Vec<i64> = tasks.iter().filter_map(|t| t["id"].as_i64()).collect();
             let agent_stats = crate::observability::agent_stats(&conn, &task_ids)?;
+            let objective_stats = crate::observability::objective_stats(
+                &conn,
+                id,
+                created,
+                &status,
+                &task_ids,
+                &agent_stats,
+            )?;
             let findings = crate::review::findings(&conn, &task_ids)?;
             let contract_value: Value = serde_json::from_str(&contract)?;
             let execution = contract_value["provider"].as_str().unwrap_or("mock");
             let mut objective = json!({"id":id,"title":title,"contract":contract_value,"status":status,"created":created,"decision":decision,"tasks":tasks,"proposals":proposals,"events":events,"messages":messages,"contract_versions":versions,"simulated":execution == "mock","execution":execution,
-                "agent_stats":agent_stats,
+                "agent_stats":agent_stats,"objective_stats":objective_stats,
                 "review_findings":findings,
                 "running_workers":running,"scheduling_enabled":status == "active",
                 "stop_pending":matches!(status.as_str(),"cancelled"|"escalated") && running > 0,

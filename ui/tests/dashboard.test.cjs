@@ -201,13 +201,15 @@ test("review inspector displays documents and a structured patch", async () => {
     window.eval(read(file));
   }
   await new Promise(resolve => setImmediate(resolve));
-  const sort = window.document.querySelector("#task-sort");
   const rowIds = () => [...window.document.querySelectorAll("#task-list tr")].map(row => row.dataset.id);
   assert.deepEqual(rowIds(), ["1", "2"]);
-  sort.value = "status"; sort.dispatchEvent(new window.Event("change"));
+  window.document.querySelector('[data-sort="status"]').click();
   assert.deepEqual(rowIds(), ["2", "1"]);
-  sort.value = "priority"; sort.dispatchEvent(new window.Event("change"));
+  window.document.querySelector('[data-sort="priority"]').click();
   assert.deepEqual(rowIds(), ["1", "2"]);
+  window.document.querySelector('[data-sort="priority"]').click();
+  assert.deepEqual(rowIds(), ["2", "1"]);
+  assert.equal(window.document.querySelector('[data-sort="priority"]').closest("th").getAttribute("aria-sort"), "ascending");
   assert.equal(window.document.querySelector("#document-content h1").textContent, "Handover");
   assert.equal(window.document.querySelector("#document-content strong").textContent, "Verified");
   assert.equal(window.document.querySelector("#diff-patch .added code").textContent, "+new");

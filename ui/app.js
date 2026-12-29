@@ -96,7 +96,7 @@ async function api(path,body,method){
   const res=await fetch(path,{method:method||(body===undefined?"GET":"POST"),headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await res.json();if(!res.ok)throw Error(data.error||"Request failed");return data;
 }
-let data,selected=null,globalLog=true,filter="all",taskSort="id",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null, integratingKind=null, stagedState={taskId:null,status:""};
+let data,selected=null,globalLog=true,filter="all",taskSort="id",taskSortDirection=1,busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null, integratingKind=null, stagedState={taskId:null,status:""};
 function notice(message,error=false){const t=$("toast");t.textContent=message;t.classList.toggle("error",error);t.hidden=false;clearTimeout(notificationTimer);notificationTimer=setTimeout(()=>t.hidden=true,5000);}
 function statusBadge(s,label){return '<span class="badge badge-'+esc(s.replaceAll(" ","-"))+'">'+esc(label||(s==="review"?"Needs review":s))+'</span>';}
 function pendingSpecification(task){
@@ -118,12 +118,23 @@ function render(){
   $("queued").textContent=count("queued");$("queued-sub").textContent=data.tasks.filter(t=>t.status==="queued"&&blocked(t)).length+" waiting for dependencies";
   $("review").textContent=count("review")+data.tasks.filter(pendingSpecification).length;$("completed").textContent=count("completed");$("task-count").textContent=data.tasks.length+" tasks";
   const statusOrder=["blocked","failed","interrupted","review","running","queued","completed","cancelled"];
-  const compare=(a,b)=>taskSort==="priority"?b.priority-a.priority||a.id-b.id:
-    taskSort==="status"?(statusOrder.indexOf(a.status)+1||99)-(statusOrder.indexOf(b.status)+1||99)||a.id-b.id:a.id-b.id;
+  const compare=(a,b)=>{
+    let result=taskSort==="priority"?a.priority-b.priority:
+      taskSort==="status"?(statusOrder.indexOf(a.status)+1||99)-(statusOrder.indexOf(b.status)+1||99):
+      taskSort==="model"?String(a.model||"").localeCompare(String(b.model||"")):a.id-b.id;
+    if(!result)result=a.id-b.id;
+    return result*taskSortDirection;
+  };
   const focusedRow=document.activeElement?.closest("#task-list tr[data-id]")?.dataset.id;
   $("task-list").innerHTML=[...data.tasks].sort(compare).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status)&&!pendingSpecification(t):
       filter==="review"?t.status==="review"||pendingSpecification(t):t.status===filter)).map(t=>
     '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(pendingSpecification(t)?"review":data.task_quota_waits?.[t.id]?"waiting for quota":t.status,pendingSpecification(t)?"Spec review":undefined)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
+  document.querySelectorAll(".tasks-panel th").forEach(th=>{
+    const button=th.querySelector("[data-sort]");if(!button)return;
+    const active=button.dataset.sort===taskSort;
+    th.setAttribute("aria-sort",active?(taskSortDirection===1?"ascending":"descending"):"none");
+    button.querySelector("span").textContent=active?(taskSortDirection===1?"↑":"↓"):"";
+  });
   if(focusedRow)$("task-list").querySelector('tr[data-id="'+focusedRow+'"]')?.focus({preventScroll:true});
   $("empty").hidden=$("task-list").children.length>0;
   const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="magnitude-local"?"Magnitude · local model availability":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
@@ -587,7 +598,7 @@ $("task-form").onsubmit=async e=>{
   const submit=e.target.querySelector("[type=submit]");submit.disabled=true;
   try{const r=await api(feature?"/api/features":"/api/tasks",{title:f.get("title"),role:f.get("role"),priority:Number(f.get("priority")),objective:f.get("objective"),acceptance:f.get("acceptance"),dependencies:[...new Set(dependencies)]});selected=r.id;globalLog=false;filter="all";$("filters").querySelectorAll("button").forEach(b=>b.classList.toggle("active",b.dataset.filter==="all"));$("task-dialog").close();await refresh();notice(feature?"Objective queued for specification":"Task queued");}catch(err){$("form-error").textContent=err.message;}finally{submit.disabled=false;}
 };
-$("task-sort").onchange=e=>{taskSort=e.target.value;document.querySelector(".tasks-table-wrap").scrollTop=0;if(data)render();};
+$("task-list").closest(".tasks-panel").querySelector("thead").onclick=e=>{const button=e.target.closest("[data-sort]");if(!button)return;const next=button.dataset.sort;if(taskSort===next)taskSortDirection*=-1;else{taskSort=next;taskSortDirection=next==="priority"?-1:1;}document.querySelector(".tasks-table-wrap").scrollTop=0;if(data)render();};
 $("filters").onclick=e=>{const b=e.target.closest("[data-filter]");if(!b)return;filter=b.dataset.filter;$("filters").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));if(data)render();};
 function selectRow(row){if(!row)return;selected=Number(row.dataset.id);globalLog=false;render();void loadBoard();renderEvents().catch(e=>notice(e.message,true));}
 $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));

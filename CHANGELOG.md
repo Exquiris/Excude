@@ -12,6 +12,7 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- Show objective wall time, recorded approval waits, review calls, additional attempts and reported Codex token usage in the objective workspace.
 - Add collaborative objective planning with bounded child-task proposals, dependency validation and shared agent notes.
 - Run separate correctness and security reviews for feature and objective builds, tracking findings across correction attempts.
 - Show recorded agent calls, elapsed time, active stages and findings in the dashboard.

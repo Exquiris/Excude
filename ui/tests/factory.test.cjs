@@ -57,9 +57,32 @@ test("factory overview reports a project whose state is held by another instance
   });
   await tick();
   const card=dom.window.document.querySelector(".factory-project-card");
-  assert.match(card.textContent,/Project state unavailable/);
+  assert.match(card.textContent,/State unavailable/);
   assert.match(card.textContent,/Factory already running or stale running\.lock/);
   assert.doesNotMatch(card.textContent,/undefined running/);
   assert.equal(card.querySelector(".factory-open-project"),null);
+  dom.window.close();
+});
+
+test("factory overview makes each available project's dispatch state and workload visible", async () => {
+  const html = fs.readFileSync(path.join(__dirname,"../factory.html"),"utf8");
+  const dom = new JSDOM(html, {
+    url:"http://localhost/",
+    runScripts:"dangerously",
+    beforeParse(window) {
+      window.setInterval = () => 0;
+      window.fetch = async () => ({ok:true,json:async()=>({
+        projects:[{id:8,name:"Northstar",available:true,archived:false,paused:false,running:2,pending:3,decisions:1,blocked:4,active_objectives:5,worker_limit:4,priority:2,quota:{dispatch_blocked:false},current_work:[{id:14,title:"Build navigation shell",role:"native"},{id:15,title:"Add smoke coverage",role:"qa"}]}],
+        activity:[],paused:false,provider_mode:"mock",worker_limit:4,running_workers:2,default_project_id:8
+      })});
+    }
+  });
+  await tick();
+  const card=dom.window.document.querySelector(".factory-project-card");
+  assert.match(card.querySelector(".factory-status-badge").textContent,/Dispatch enabled/);
+  assert.deepEqual([...card.querySelectorAll(".factory-project-metrics dt")].map(el=>el.textContent),["Running","Queued","Decisions","Blocked","Objectives"]);
+  assert.deepEqual([...card.querySelectorAll(".factory-project-metrics dd")].map(el=>el.textContent),["2","3","1","4","5"]);
+  assert.deepEqual([...card.querySelectorAll(".factory-current-work li strong")].map(el=>el.textContent),["Build navigation shell","Add smoke coverage"]);
+  assert.match(card.querySelector(".factory-current-work").textContent,/#14 · native/);
   dom.window.close();
 });

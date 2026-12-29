@@ -8,6 +8,7 @@ mod delivery;
 mod delivery_fixture;
 mod feature;
 mod git_snapshot;
+mod instance_lock;
 #[allow(dead_code)] // Protected authority and VM adapter remain unconnected to live dispatch.
 mod lab_authority;
 #[allow(dead_code)] // Synthetic controller awaiting a qualified platform adapter.
@@ -39,6 +40,7 @@ use axum::{
 use backend::ExecutionBackend;
 use config::{Config, Profile};
 use db::{Db, NewTask, Task};
+use instance_lock::InstanceLock;
 use quota::{Decision, Quota};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2167,21 +2169,6 @@ fn read_lab_file(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-struct InstanceLock(PathBuf);
-impl InstanceLock {
-    fn acquire(path: &Path) -> Result<Self> {
-        use std::io::Write;
-        let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(path)
-            .context("Factory already running or stale running.lock; inspect processes before deleting lock")?;
-        writeln!(f, "{}", std::process::id())?;
-        Ok(Self(path.to_path_buf()))
-    }
-}
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Dashboard>> {
     local_mutation(&headers, app.cfg.server.port)?;
     let quota = app.quota.lock().unwrap().clone();

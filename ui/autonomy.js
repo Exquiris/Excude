@@ -56,6 +56,30 @@
     parent.append(node);
     return node;
   }
+  function duration(seconds) {
+    if (!Number.isFinite(seconds)) return "unavailable";
+    const value = Math.max(0, Math.floor(seconds));
+    const hours = Math.floor(value / 3600);
+    const minutes = Math.floor((value % 3600) / 60);
+    return [hours ? hours + "h" : "", minutes ? minutes + "m" : "", (value % 60) + "s"].filter(Boolean).join(" ");
+  }
+  function renderObjectiveStats(section, stats) {
+    text(section, "h4", "Objective statistics");
+    const list = text(section, "ul", "");
+    text(list, "li", `Wall time · ${duration(stats.wall_seconds)}`);
+    text(list, "li", `Approval wait · ${duration(stats.approval_wait_seconds)}${stats.approval_wait_active ? " · waiting now" : ""}`);
+    text(list, "li", `Review calls · ${stats.review_calls} · security review calls · ${stats.security_review_calls}`);
+    text(list, "li", `Additional task attempts · ${stats.correction_attempts}`);
+    const tokens = stats.tokens;
+    const count = value => value == null ? "unavailable" : Number(value).toLocaleString();
+    if (!tokens?.reported_turns) {
+      text(list, "li", "Token usage · unavailable (no reported turns)");
+    } else {
+      text(list, "li", `Reported tokens · ${count(tokens.input_tokens)} input · ${count(tokens.output_tokens)} output · ${tokens.reported_turns} turns`);
+      text(list, "li", `Included in totals · ${count(tokens.cached_input_tokens)} cached input · ${count(tokens.reasoning_output_tokens)} reasoning output`);
+      text(section, "p", "Token totals cover reported completed turns only. Interrupted or unreported turns may be missing.");
+    }
+  }
   function renderDelivery(section, obj) {
     const delivery = obj.delivery;
     const spec = delivery.specifications.at(-1);
@@ -171,6 +195,7 @@
       if (obj.delivery) renderDelivery(section, obj);
       const accepted = (obj.tasks || []).filter(task => task.status === "completed").length;
       text(section, "p", `${accepted}/${(obj.tasks || []).length} accepted task outputs · ${obj.execution === "codex" ? "live Codex" : "mock"} execution`);
+      if (obj.objective_stats) renderObjectiveStats(section, obj.objective_stats);
       if (obj.agent_stats) {
         const stats = obj.agent_stats;
         text(section, "h4", "Agent activity");

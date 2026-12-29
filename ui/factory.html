@@ -60,9 +60,21 @@ async function refresh(){try{
   const card=add(projects,"article","");card.className="panel factory-project-card";
   add(card,"h2",p.name+(p.archived?" · archived":""));
   if(!p.archived&&p.available!==false){
-   add(card,"p",`${p.paused?"Paused":"Dispatch enabled"} · ${p.running} running · ${p.pending} queued · ${p.decisions} decisions · ${p.blocked} blocked · ${p.active_objectives} active objectives`);
+   const dispatchStatus=data.paused?"Factory paused":p.paused?"Project paused":p.quota?.dispatch_blocked?"Quota blocked":"Dispatch enabled";
+   const status=add(card,"div","");status.className="factory-project-status";
+   const badge=add(status,"span",dispatchStatus);badge.className="factory-status-badge "+(data.paused||p.paused?"is-paused":p.quota?.dispatch_blocked?"is-blocked":"is-enabled");
+   const metrics=add(status,"dl","");metrics.className="factory-project-metrics";
+   for(const [label,value] of [["Running",p.running],["Queued",p.pending],["Decisions",p.decisions],["Blocked",p.blocked],["Objectives",p.active_objectives]]){const item=add(metrics,"div","");add(item,"dt",label);add(item,"dd",String(value));}
+   const work=add(card,"section","");work.className="factory-current-work";
+   add(work,"h3","Current work");
+   if(p.current_work?.length){
+    const list=add(work,"ul","");
+    for(const task of p.current_work){const item=add(list,"li","");add(item,"strong",task.title);add(item,"span",`#${task.id} · ${task.role}`);}
+   }else{
+    add(work,"p",p.pending?`No tasks running · ${p.pending} queued`:"No tasks running");
+   }
    add(card,"p",`${p.repository||""} · ${p.profile||""} · Worker ceiling ${p.worker_limit}`);
-   if(p.quota)add(card,"p",`Provider quota: ${p.quota.dispatch_blocked?`Dispatch blocked · ${p.quota.reason}`:p.quota.blocked||p.quota.error?"Unavailable":"Available"}`);
+   if(p.quota&&(p.quota.blocked||p.quota.error))add(card,"p",`Provider quota: Unavailable${p.quota.reason?` · ${p.quota.reason}`:""}`);
    const actions=add(card,"div","");actions.className="factory-project-actions";
    const limit=add(actions,"label","Worker ceiling ");const number=document.createElement("input");
    number.type="number";number.min=1;number.max=16;number.value=p.worker_limit;limit.append(number);
@@ -70,7 +82,12 @@ async function refresh(){try{
    const link=add(actions,"a","Open project");link.href="/?project="+p.id;link.className="factory-open-project";
    const toggle=add(actions,"button",p.paused?"Resume project":"Pause project");toggle.className="secondary";toggle.onclick=()=>action("/projects/"+p.id,{paused:!p.paused});
   }else if(!p.archived){
-   add(card,"p",`Project state unavailable: ${p.error||"another Excude process may be using this project"}`);
+   const status=add(card,"div","");status.className="factory-project-status";
+   const badge=add(status,"span","State unavailable");badge.className="factory-status-badge is-unavailable";
+   add(card,"p",p.error||"Another Excude process may be using this project.");
+  }else{
+   const status=add(card,"div","");status.className="factory-project-status";
+   const badge=add(status,"span","Archived");badge.className="factory-status-badge is-archived";
   }
   let actions=card.querySelector(".factory-project-actions");
   if(!actions){actions=add(card,"div","");actions.className="factory-project-actions";}
