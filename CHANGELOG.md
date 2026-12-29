@@ -5,6 +5,11 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- Add collaborative objective planning with bounded child-task proposals, dependency validation and shared agent notes.
+- Run separate correctness and security reviews for feature and objective builds, tracking findings across correction attempts.
+- Show recorded agent calls, elapsed time, active stages and findings in the dashboard.
+- Support a shared factory instance with separate project state and scheduling limits.
+- Document the runtime and collaborative data flows in the README.
 - Add objective intake for trusted live profiles with versioned specification review before implementation, and a fixed mock delivery fixture with verified candidate handoff and recovery.
 - Bind objective preflight to committed repository bytes, verify those bytes in the disposable VM, and stage scoped returned candidates in a private review repository after operator approval.
 - Add a visible status tracker for the recovery and lesson workstreams.

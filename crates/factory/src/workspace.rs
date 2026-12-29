@@ -115,6 +115,49 @@ pub async fn prepare(db: &Db, root: &Path, repo: &Path, task: &Task) -> Result<P
     db.workspace(task.id, path, &branch)?;
     Ok(worktree)
 }
+
+/// Start a dependent objective task from its declared, reviewed dependency
+/// branches. Changes remain inside the task worktree until objective approval.
+pub async fn prepare_objective_task(
+    db: &Db,
+    root: &Path,
+    repo: &Path,
+    task: &Task,
+) -> Result<PathBuf> {
+    let worktree = prepare(db, root, repo, task).await?;
+    for dependency_id in &task.dependencies {
+        let dependency = db.get(*dependency_id)?;
+        anyhow::ensure!(
+            dependency.status == "completed",
+            "objective dependency #{dependency_id} is not accepted"
+        );
+        let branch = dependency.branch.as_deref().with_context(|| {
+            format!("objective dependency #{dependency_id} has no output branch")
+        })?;
+        if git(&worktree, &["merge-base", "--is-ancestor", branch, "HEAD"])
+            .await
+            .is_ok()
+        {
+            continue;
+        }
+        git(&worktree, &["merge", "--no-edit", "--no-ff", branch])
+            .await
+            .with_context(|| format!("merging accepted objective dependency #{dependency_id}"))?;
+    }
+    Ok(worktree)
+}
+
+/// Turn reviewed worktree content into a durable branch commit without
+/// integrating it into the project checkout.
+pub async fn preserve_reviewed_output(
+    repo: &Path,
+    state: &Path,
+    task: &Task,
+    db: &Db,
+) -> Result<()> {
+    prepare_integration(repo, state, task, db).await
+}
+
 pub async fn verify_integrated(repo: &Path, task: &Task) -> Result<()> {
     let path = task.worktree.as_ref().context("no worktree recorded")?;
     let branch = task.branch.as_ref().context("no branch recorded")?;
@@ -1243,6 +1286,83 @@ mod tests {
         drop(sandbox);
         std::fs::remove_dir_all(root).unwrap();
         let _ = task;
+    }
+
+    #[tokio::test]
+    async fn dependent_objective_worktree_contains_reviewed_dependency_without_changing_main() {
+        let (root, state, first, db) = integration_fixture("objective-dependency").await;
+        let repo = root.join("repo");
+        let first_worktree = Path::new(first.worktree.as_deref().unwrap());
+        std::fs::write(first_worktree.join("file.txt"), "accepted dependency\n").unwrap();
+        git(first_worktree, &["add", "file.txt"]).await.unwrap();
+        git(first_worktree, &["commit", "-m", "accepted dependency"])
+            .await
+            .unwrap();
+        db.workspace(
+            first.id,
+            first.worktree.as_deref().unwrap(),
+            first.branch.as_deref().unwrap(),
+        )
+        .unwrap();
+        db.action(first.id, &["queued"], "completed").unwrap();
+        let second_id = db
+            .add(crate::db::NewTask {
+                title: "Dependent task".into(),
+                role: "qa".into(),
+                objective: "Use accepted work".into(),
+                acceptance: "Dependency is present".into(),
+                priority: 1,
+                dependencies: vec![first.id],
+            })
+            .unwrap();
+        let second = db.get(second_id).unwrap();
+        let second_worktree = prepare_objective_task(&db, &state, &repo, &second)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(second_worktree.join("file.txt")).unwrap(),
+            "accepted dependency\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "base\n"
+        );
+        assert_eq!(
+            repo_head(&repo).await.unwrap(),
+            git(&repo, &["rev-parse", "main"]).await.unwrap()
+        );
+        db.workspace(
+            second_id,
+            second_worktree.to_str().unwrap(),
+            "factory/task-2",
+        )
+        .unwrap();
+        std::fs::write(second_worktree.join("verify.txt"), "dependent output\n").unwrap();
+        git(&second_worktree, &["add", "verify.txt"]).await.unwrap();
+        git(&second_worktree, &["commit", "-m", "dependent output"])
+            .await
+            .unwrap();
+        db.action(second_id, &["queued"], "completed").unwrap();
+        let final_task = db.get(second_id).unwrap();
+        let staged = StagedIntegration::create(&repo, &state, &final_task, &db)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.path().join("file.txt")).unwrap(),
+            "accepted dependency\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(staged.path().join("verify.txt")).unwrap(),
+            "dependent output\n"
+        );
+        staged.apply(&repo, &state, &final_task, &db).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "accepted dependency\n"
+        );
+        remove_integrated(&repo, &first).await.unwrap();
+        remove_integrated(&repo, &final_task).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

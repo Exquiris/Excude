@@ -20,8 +20,11 @@ mod lessons;
 mod manifest;
 mod objective_candidate;
 mod objective_plan;
+mod observability;
 mod provider;
 mod quota;
+mod registry;
+mod review;
 mod vm_backend;
 mod vm_objective_input;
 mod workspace;
@@ -62,6 +65,7 @@ struct App {
     integration_lock: Arc<tokio::sync::Mutex<()>>,
     dispatch_lock: Arc<Mutex<()>>,
     wake: Arc<tokio::sync::Notify>,
+    capacity: Arc<registry::Capacity>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct QuotaWait {
@@ -147,9 +151,25 @@ async fn submit_feature(
     Ok(Json(json!({"id":id})))
 }
 
+async fn feature_progress(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<observability::FeatureProgress>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    Ok(Json(observability::feature_progress(&app.db, id)?))
+}
+
 fn autonomy_available(app: &App) -> Result<()> {
-    if app.cfg.provider.mode != "mock" || app.manifests.is_some() {
-        bail!("bounded autonomy is available only in non-manifest mock mode");
+    if !["mock", "codex"].contains(&app.cfg.provider.mode.as_str()) || app.manifests.is_some() {
+        bail!("bounded objectives require a supported non-manifest project profile");
+    }
+    Ok(())
+}
+fn mock_autonomy_available(app: &App) -> Result<()> {
+    autonomy_available(app)?;
+    if app.cfg.provider.mode != "mock" {
+        bail!("this scenario uses simulated workers and is available only in mock mode");
     }
     Ok(())
 }
@@ -158,8 +178,11 @@ async fn list_objectives(State(app): State<App>, headers: HeaderMap) -> ApiResul
     autonomy_available(&app)?;
     let mut value = app.db.objectives()?;
     value["defaults"] = json!({"repository":app.cfg.project.repo.to_string_lossy(),
+        "execution":app.cfg.provider.mode,
+        "max_workers":app.cfg.budget.max_concurrent_agents,
         "roles":app.profile.roles.iter().filter(|r| !app.profile.approval_roles.contains(r)).collect::<Vec<_>>(),
         "delivery_fixture":delivery::available(&app.cfg, &app.profile)});
+    value["execution"] = json!(app.cfg.provider.mode);
     Ok(Json(value))
 }
 #[derive(Deserialize)]
@@ -193,7 +216,7 @@ async fn start_objective(
     Json(start): Json<autonomy::Start>,
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
-    autonomy_available(&app)?;
+    mock_autonomy_available(&app)?;
     let repo = app.cfg.project.repo.to_string_lossy();
     let id = app.db.start_objective(start, &repo, &app.profile)?;
     app.wake.notify_one();
@@ -207,7 +230,7 @@ async fn submit_delivery(
     Json(input): Json<delivery::Submit>,
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
-    autonomy_available(&app)?;
+    mock_autonomy_available(&app)?;
     let id = app.db.submit_delivery(input, &app.cfg, &app.profile)?;
     Ok(Json(
         json!({"id":id,"status":"awaiting_spec","execution":"mock_only"}),
@@ -221,7 +244,7 @@ async fn delivery_action(
     Json(action): Json<delivery::Action>,
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
-    autonomy_available(&app)?;
+    mock_autonomy_available(&app)?;
     let worker = app.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = worker.dispatch_lock.lock().unwrap();
@@ -243,11 +266,12 @@ async fn import_objective_plan(
     local_mutation(&headers, app.cfg.server.port)?;
     autonomy_available(&app)?;
     let _guard = app.dispatch_lock.lock().unwrap();
-    Ok(Json(app.db.import_mock_plan(
-        &plan,
-        &app.cfg,
-        &app.profile,
-    )?))
+    let result = if app.cfg.provider.mode == "codex" {
+        app.db.import_live_plan(&plan, &app.cfg, &app.profile)?
+    } else {
+        app.db.import_mock_plan(&plan, &app.cfg, &app.profile)?
+    };
+    Ok(Json(result))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,7 +295,7 @@ async fn amend_objective(
     Json(amendment): Json<ObjectiveAmendment>,
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
-    autonomy_available(&app)?;
+    mock_autonomy_available(&app)?;
     let _guard = app.dispatch_lock.lock().unwrap();
     let revision = app.db.amend_objective(
         id,
@@ -286,6 +310,71 @@ async fn amend_objective(
         json!({"revision":revision,"authority":"local_api_unverified","status":"paused"}),
     ))
 }
+
+async fn integrate_live_objective(app: &App, objective_id: i64) -> Result<()> {
+    let mapping = app.db.managed_tasks()?;
+    let all_tasks = app.db.list()?;
+    let tasks: Vec<_> = all_tasks
+        .into_iter()
+        .filter(|task| mapping.get(&task.id) == Some(&objective_id))
+        .collect();
+    anyhow::ensure!(!tasks.is_empty(), "objective has no task graph");
+    anyhow::ensure!(
+        tasks.iter().all(|task| task.status == "completed"),
+        "all objective tasks must pass review before integration"
+    );
+    let depended_on: std::collections::BTreeSet<i64> = tasks
+        .iter()
+        .flat_map(|task| task.dependencies.iter().copied())
+        .collect();
+    let terminals: Vec<_> = tasks
+        .iter()
+        .filter(|task| !depended_on.contains(&task.id))
+        .collect();
+    anyhow::ensure!(
+        terminals.len() == 1,
+        "live objective must have one final task branch"
+    );
+    let final_task = terminals[0];
+    let staged = workspace::StagedIntegration::create(
+        &app.cfg.project.repo,
+        &app.state_dir,
+        final_task,
+        &app.db,
+    )
+    .await?;
+    app.db.event(
+        Some(final_task.id),
+        "Objective integration verification started",
+    )?;
+    let gates = provider::run_gates_with_evidence(
+        &app.cfg,
+        &app.profile,
+        &app.db,
+        final_task,
+        &staged.path(),
+        None,
+    )
+    .await?;
+    anyhow::ensure!(!gates.is_empty(), "no objective integration gates ran");
+    staged.validate(&app.cfg.project.repo, final_task).await?;
+    staged
+        .apply(&app.cfg.project.repo, &app.state_dir, final_task, &app.db)
+        .await?;
+    for task in &tasks {
+        workspace::remove_integrated(&app.cfg.project.repo, task).await?;
+    }
+    app.db.record_live_integration(objective_id, "accept")?;
+    app.db.event(
+        Some(final_task.id),
+        &format!(
+            "Objective integration verified and accepted; gates: {}",
+            gates.join(", ")
+        ),
+    )?;
+    Ok(())
+}
+
 async fn objective_action(
     State(app): State<App>,
     AxumPath(id): AxumPath<i64>,
@@ -294,9 +383,31 @@ async fn objective_action(
 ) -> ApiResult<Json<Value>> {
     local_mutation(&headers, app.cfg.server.port)?;
     autonomy_available(&app)?;
-    let _guard = app.dispatch_lock.lock().unwrap();
+    let _integration = app.integration_lock.try_lock().map_err(|_| {
+        anyhow::anyhow!("another integration is in progress; try again after it finishes")
+    })?;
+    if action.action == "accept" && app.cfg.provider.mode == "codex" {
+        let decision = action.decision.as_deref().unwrap_or("");
+        if decision.trim().is_empty() || decision.len() > 4000 {
+            return Err(anyhow::anyhow!("a bounded integration decision is required").into());
+        }
+        let objective_list = app.db.objectives()?;
+        let status = objective_list["objectives"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == id))
+            .and_then(|item| item["status"].as_str())
+            .context("objective not found")?;
+        if status != "ready" {
+            return Err(anyhow::anyhow!("objective is not awaiting integration").into());
+        }
+        integrate_live_objective(&app, id).await?;
+    }
+    let _dispatch = app.dispatch_lock.lock().unwrap();
     app.db
         .objective_action(id, &action.action, action.decision.as_deref())?;
+    if action.action == "reject" && app.cfg.provider.mode == "codex" {
+        app.db.record_live_integration(id, "reject")?;
+    }
     app.wake.notify_one();
     Ok(Json(json!({"ok":true,"authority":"local_api_unverified"})))
 }
@@ -344,12 +455,13 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live | --check-objective-plan PLAN.json [--verify-vm-input | --verify-vm-executor] | --stage-objective-candidate PLAN.json RESULT.json NEW_DIRECTORY | --check-lab-manifest MANIFEST.json | --check-lab-cleanup MANIFEST.json REPORT.json | --check-vm-preflight]");
+        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live] [--factory-only | --check-objective-plan PLAN.json [--verify-vm-input | --verify-vm-executor] | --stage-objective-candidate PLAN.json RESULT.json NEW_DIRECTORY | --check-lab-manifest MANIFEST.json | --check-lab-cleanup MANIFEST.json REPORT.json | --check-vm-preflight]");
         return Ok(());
     }
     let root = std::env::current_dir()?.canonicalize()?;
     let mut path = PathBuf::from("config/factory.toml");
     let mut live = false;
+    let mut factory_only = false;
     let mut check_plan: Option<PathBuf> = None;
     let mut verify_vm_input = false;
     let mut verify_vm_executor = false;
@@ -367,6 +479,7 @@ async fn main() -> Result<()> {
                 path = PathBuf::from(args.get(i).context("--config needs a path")?);
             }
             "--live" => live = true,
+            "--factory-only" => factory_only = true,
             "--qualify-vm" => qualify_vm = true,
             "--verify-vm-input" => verify_vm_input = true,
             "--verify-vm-executor" => verify_vm_executor = true,
@@ -414,6 +527,18 @@ async fn main() -> Result<()> {
         }
         i += 1;
     }
+    anyhow::ensure!(
+        !factory_only
+            || !(qualify_vm
+                || verify_vm_input
+                || verify_vm_executor
+                || check_vm_preflight
+                || demo_lab
+                || check_plan.is_some()
+                || check_lab.is_some()
+                || check_lab_cleanup.is_some()),
+        "--factory-only starts the dashboard and cannot be combined with qualification or diagnostic commands"
+    );
     if let Some((plan, artifact, directory)) = stage_candidate {
         anyhow::ensure!(
             !live
@@ -594,13 +719,78 @@ async fn main() -> Result<()> {
         if !live {
             bail!("Live mode requires explicit --live");
         }
-        workspace::validate_repo(&cfg.project.repo)
-            .await
-            .context("configure an existing, initialized game Git repository")?;
+        if !factory_only {
+            workspace::validate_repo(&cfg.project.repo)
+                .await
+                .with_context(|| {
+                    format!(
+                        "configure project.repo to an existing, initialized Git repository (current value: {})",
+                        cfg.project.repo.display()
+                    )
+                })?;
+        }
     } else if live {
         bail!("--live requires provider.mode=codex");
     }
-    let base = root.join(".factory");
+    let port = cfg.server.port;
+    let capacity = Arc::new(registry::Capacity::new(cfg.budget.max_concurrent_agents));
+    let namespace = factory_only.then(|| "factory-registry-context".to_owned());
+    let (app, lock) = open_project(
+        root.clone(),
+        path.clone(),
+        cfg,
+        profile,
+        contract,
+        live,
+        !factory_only,
+        namespace,
+        capacity.clone(),
+        None,
+    )
+    .await?;
+    let registry = registry::Registry::open(app.clone(), lock, live, factory_only).await?;
+    let routes = registry::gateway(registry.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    println!(
+        "Factory dashboard: http://127.0.0.1:{} ({})",
+        port, app.cfg.provider.mode
+    );
+    // On orderly shutdown stop dispatch; in-flight tasks are recovered as interrupted on next startup.
+    axum::serve(listener, routes)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            registry.pause_all_for_shutdown();
+        })
+        .await?;
+    Ok(())
+}
+
+async fn open_project(
+    root: PathBuf,
+    path: PathBuf,
+    mut cfg: Config,
+    profile: Profile,
+    contract: String,
+    live: bool,
+    validate_repository: bool,
+    namespace: Option<String>,
+    capacity: Arc<registry::Capacity>,
+    state_root: Option<PathBuf>,
+) -> Result<(App, InstanceLock)> {
+    if cfg.provider.mode == "codex" {
+        anyhow::ensure!(
+            live && !profile.mock_only && !profile.manifest_required,
+            "live project requires --live and a supported profile"
+        );
+        if validate_repository {
+            workspace::validate_repo(&cfg.project.repo).await?;
+        }
+    }
+    if let Some(namespace) = namespace {
+        cfg.project.state_namespace = Some(namespace);
+    }
+    let registered_project_state = state_root.is_some();
+    let base = state_root.unwrap_or_else(|| root.clone()).join(".factory");
     // Never allow mock tasks to spill into real execution.
     let mut state_dir = base.join(&cfg.provider.mode);
     if let Some(namespace) = &cfg.project.state_namespace {
@@ -612,7 +802,7 @@ async fn main() -> Result<()> {
     // An atomic lock prevents multiple factory instances sharing the same database.
     // If a process crashes, inspect workers then remove the lock manually.
     let lock_path = state_dir.join("running.lock");
-    let _lock = InstanceLock::acquire(&lock_path)?;
+    let lock = InstanceLock::acquire(&lock_path)?;
     let db = Db::open(&state_dir.join("factory.db"))?;
     let mut budget = cfg.budget.clone();
     if let Some(value) = db.setting("budget_controls")? {
@@ -649,26 +839,20 @@ async fn main() -> Result<()> {
         integration_lock: Arc::new(tokio::sync::Mutex::new(())),
         dispatch_lock: Arc::new(Mutex::new(())),
         wake: Arc::new(tokio::sync::Notify::new()),
+        capacity,
     };
     if app.cfg.provider.mode == "mock"
+        && !registered_project_state
         && app.cfg.project.state_namespace.is_none()
         && app.db.list()?.is_empty()
     {
         seed_demo(&app)?;
     }
-    let monitor = app.clone();
-    tokio::spawn(async move {
-        monitor_quota(monitor).await;
-    });
-    let scheduler = app.clone();
-    tokio::spawn(async move {
-        schedule(scheduler).await;
-    });
-    let routes = Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../../../ui/index.html")) }),
-        )
+    Ok((app, lock))
+}
+
+fn static_routes() -> Router {
+    Router::new()
         .route(
             "/assets/excude-mark.svg",
             get(|| async {
@@ -684,6 +868,30 @@ async fn main() -> Result<()> {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
                     include_str!("../../../ui/app.css"),
+                )
+            }),
+        )
+        .route(
+            "/project-scope.js",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    include_str!("../../../ui/project-scope.js"),
+                )
+            }),
+        )
+        .route(
+            "/feature-progress.js",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/javascript; charset=utf-8",
+                    )],
+                    include_str!("../../../ui/feature-progress.js"),
                 )
             }),
         )
@@ -759,6 +967,15 @@ async fn main() -> Result<()> {
                 )
             }),
         )
+}
+
+fn project_routes(app: App) -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../../../ui/index.html")) }),
+        )
+        .merge(static_routes().with_state::<App>(()))
         .route("/api/dashboard", get(dashboard))
         .route("/api/lab/dashboard", get(lab_dashboard))
         .route(
@@ -774,6 +991,7 @@ async fn main() -> Result<()> {
         .route("/api/lesson-metrics", get(lesson_metrics))
         .route("/api/tasks", post(add_task))
         .route("/api/features", post(submit_feature))
+        .route("/api/features/{id}/progress", get(feature_progress))
         .route("/api/lessons", get(list_lessons).post(create_lesson))
         .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
         .route("/api/lessons/{id}/feedback", post(lesson_feedback))
@@ -795,20 +1013,7 @@ async fn main() -> Result<()> {
         .route("/api/budget", post(update_budget))
         .route("/api/budget/reset", post(reset_budget))
         .route("/api/mock/quota", post(mock_quota))
-        .with_state(app.clone());
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", app.cfg.server.port)).await?;
-    println!(
-        "Factory dashboard: http://127.0.0.1:{} ({})",
-        app.cfg.server.port, app.cfg.provider.mode
-    );
-    // On orderly shutdown stop dispatch; in-flight tasks are recovered as interrupted on next startup.
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = app.db.set_paused(true);
-        })
-        .await?;
-    Ok(())
+        .with_state(app)
 }
 
 /// Synthetic lab status for the read-only dashboard. This is intentionally
@@ -1784,30 +1989,6 @@ async fn monitor_quota(app: App) {
         sleep(Duration::from_secs(delay)).await;
     }
 }
-async fn schedule(app: App) {
-    // Single scheduler loop + process lock. Claim persisted before a worker starts.
-    loop {
-        if let Err(e) = dispatch_once(&app) {
-            tracing::warn!("scheduler: {e:#}");
-        }
-        let quota = app.quota.lock().unwrap().clone();
-        let policy = quota::decision(&quota, &app.budget.lock().unwrap(), quota::now());
-        let waiting = policy.conservative;
-        if waiting {
-            // Monitor and operator changes wake the scheduler; the timeout also
-            // retries after a missed notification or a persistence error.
-            tokio::select! {
-                _ = app.wake.notified() => {},
-                _ = sleep(Duration::from_secs(app.cfg.budget.monitor_interval_secs)) => {},
-            }
-        } else {
-            tokio::select! {
-                _ = app.wake.notified() => {},
-                _ = sleep(Duration::from_secs(1)) => {},
-            }
-        }
-    }
-}
 fn eligible_model<'a>(
     app: &'a App,
     task: &Task,
@@ -1903,12 +2084,19 @@ fn validate_dispatch(app: &App, task: &Task, manifest: Option<&manifest::Manifes
     }
     Ok(())
 }
-fn spawn_claimed(app: &App, task: Task, model: String, manifest: Option<manifest::Manifest>) {
+fn spawn_claimed(
+    app: &App,
+    task: Task,
+    model: String,
+    manifest: Option<manifest::Manifest>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let worker = app.clone();
     if let Some(manifest) = manifest {
         let (sender, receiver) = tokio::sync::watch::channel(false);
         app.sessions.lock().unwrap().insert(task.id, sender);
         tokio::spawn(async move {
+            let _permit = permit;
             let id = task.id;
             let result = run_synthetic(&worker, &task, manifest, receiver).await;
             worker.sessions.lock().unwrap().remove(&id);
@@ -1924,11 +2112,24 @@ fn spawn_claimed(app: &App, task: Task, model: String, manifest: Option<manifest
         });
     } else {
         tokio::spawn(async move {
+            let _permit = permit;
             let id = task.id;
             if let Err(e) = run_task(worker.clone(), task, model).await {
-                let _ = worker
-                    .db
-                    .finish(id, "interrupted", &format!("Worker error: {e:#}"), true);
+                let summary = format!("Worker error: {e:#}");
+                let recorded = if worker.cfg.provider.mode == "codex"
+                    && worker.db.objective_for_task(id).ok().flatten().is_some()
+                {
+                    worker
+                        .db
+                        .finish_live_objective_task(id, "interrupted", &summary, true)
+                } else {
+                    worker.db.finish(id, "interrupted", &summary, true)
+                };
+                if let Err(record_error) = recorded {
+                    tracing::warn!(
+                        "could not record worker failure for task {id}: {record_error:#}"
+                    );
+                }
             }
             worker.wake.notify_one();
         });
@@ -2024,7 +2225,16 @@ async fn run_synthetic(
 fn dispatch_manual(app: &App, id: i64) -> Result<()> {
     // Serialize capacity checks and claims with the scheduler.
     let _guard = app.dispatch_lock.lock().unwrap();
+    anyhow::ensure!(
+        app.db.setting("project_archived")?.as_deref() != Some("true"),
+        "project is archived"
+    );
     let tasks = app.db.list()?;
+    anyhow::ensure!(
+        tasks.iter().filter(|task| task.status == "running").count()
+            < app.budget.lock().unwrap().max_concurrent_agents,
+        "project worker limit is full"
+    );
     let task = tasks
         .iter()
         .find(|t| t.id == id)
@@ -2034,9 +2244,11 @@ fn dispatch_manual(app: &App, id: i64) -> Result<()> {
     let model = eligible_model(app, task, &tasks, &policy)?.to_owned();
     let manifest = current_manifest(app, &tasks)?;
     validate_dispatch(app, task, manifest.as_ref())?;
+    let permit = app.capacity.acquire()?;
     if !app.db.claim_manual(id, &model)? {
         bail!("task state changed; refresh and try again");
     }
+    app.db.event(Some(id), "Worker dispatched")?;
     if let Some(m) = &manifest {
         if let Err(error) = app.db.bind_run(id, m) {
             app.db
@@ -2044,14 +2256,24 @@ fn dispatch_manual(app: &App, id: i64) -> Result<()> {
             return Err(error);
         }
     }
-    spawn_claimed(app, task.clone(), model, manifest);
+    spawn_claimed(app, task.clone(), model, manifest, permit);
     Ok(())
 }
 
-fn dispatch_once(app: &App) -> Result<()> {
+fn dispatch_once(app: &App) -> Result<bool> {
+    if app.capacity.paused() {
+        return Ok(false);
+    }
     let _guard = app.dispatch_lock.lock().unwrap();
-    if app.cfg.provider.mode == "mock" && app.manifests.is_none() {
-        app.db.expire_objectives()?;
+    if app.db.setting("project_archived")?.as_deref() == Some("true") {
+        return Ok(false);
+    }
+    app.db.expire_objectives()?;
+    // Pausing is an operator decision. Provider quota transitions observed during
+    // that pause are retained in telemetry, but do not create misleading activity
+    // until dispatch is enabled again and the scheduler can act on them.
+    if app.db.paused()? {
+        return Ok(false);
     }
     let quota = app.quota.lock().unwrap().clone();
     let budget = app.budget.lock().unwrap().clone();
@@ -2077,10 +2299,14 @@ fn dispatch_once(app: &App) -> Result<()> {
             )?;
         }
     }
-    if app.db.paused()? || policy.limit == 0 {
-        return Ok(());
+    if policy.limit == 0 {
+        return Ok(false);
     }
-    let mut tasks = app.db.list()?;
+    let tasks = app.db.list()?;
+    if tasks.iter().filter(|task| task.status == "running").count() >= budget.max_concurrent_agents
+    {
+        return Ok(false);
+    }
     if !tasks.iter().any(|t| {
         t.status == "queued"
             && !app.profile.approval_roles.contains(&t.role)
@@ -2088,7 +2314,7 @@ fn dispatch_once(app: &App) -> Result<()> {
                 .iter()
                 .all(|id| tasks.iter().any(|d| d.id == *id && d.status == "completed"))
     }) {
-        return Ok(());
+        return Ok(false);
     }
     let manifest = current_manifest(app, &tasks)?;
     for index in 0..tasks.len() {
@@ -2099,9 +2325,13 @@ fn dispatch_once(app: &App) -> Result<()> {
         if validate_dispatch(app, task, manifest.as_ref()).is_err() {
             continue;
         }
+        let Ok(permit) = app.capacity.acquire() else {
+            return Ok(false);
+        };
         if !app.db.claim(task.id, &model)? {
             continue;
         }
+        app.db.event(Some(task.id), "Worker dispatched")?;
         if let Some(m) = &manifest {
             if let Err(error) = app.db.bind_run(task.id, m) {
                 app.db
@@ -2109,10 +2339,10 @@ fn dispatch_once(app: &App) -> Result<()> {
                 return Err(error);
             }
         }
-        spawn_claimed(app, task.clone(), model, manifest.clone());
-        tasks[index].status = "running".into();
+        spawn_claimed(app, task.clone(), model, manifest.clone(), permit);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
     let recorded = db.get(task.id)?;
@@ -2126,11 +2356,8 @@ fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
 async fn run_task(app: App, task: Task, model: String) -> Result<()> {
     let objective = app.db.objective_for_task(task.id)?;
     if let Some(id) = objective {
-        if app.cfg.provider.mode != "mock" {
-            bail!("live objective execution requires a qualified execution boundary");
-        }
         if app.db.is_delivery(id)? {
-            autonomy_available(&app)?;
+            mock_autonomy_available(&app)?;
             anyhow::ensure!(
                 delivery::available(&app.cfg, &app.profile),
                 "fixture delivery is disabled for this profile"
@@ -2148,7 +2375,13 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
         &format!("Workflow attempt {} started", task.attempts + 1),
     )?;
     let worktree = if app.cfg.provider.mode == "codex" {
-        Some(workspace::prepare(&app.db, &app.state_dir, &app.cfg.project.repo, &task).await?)
+        let path = if objective.is_some() {
+            workspace::prepare_objective_task(&app.db, &app.state_dir, &app.cfg.project.repo, &task)
+                .await?
+        } else {
+            workspace::prepare(&app.db, &app.state_dir, &app.cfg.project.repo, &task).await?
+        };
+        Some(path)
     } else {
         None
     };
@@ -2164,9 +2397,18 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
     } else {
         None
     };
+    let objective_profile = if objective.is_some() && app.cfg.provider.mode == "codex" {
+        let mut profile = (*app.profile).clone();
+        // A first review plus a correction attempt is needed for the objective
+        // feedback loop. The objective's own attempt and model limits still apply.
+        profile.review_rounds = profile.review_rounds.max(2);
+        Some(profile)
+    } else {
+        None
+    };
     let execution = provider::Execution {
         cfg: &app.cfg,
-        profile: &app.profile,
+        profile: objective_profile.as_ref().unwrap_or(&app.profile),
         contract: &app.contract,
         db: &app.db,
         task: &task,
@@ -2218,6 +2460,54 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
     };
     if objective.is_some() {
         autonomy_available(&app)?;
+        if app.cfg.provider.mode == "codex" {
+            return match result {
+                provider::Outcome::Review(summary) => {
+                    let current = app.db.get(task.id)?;
+                    if current.worktree.is_some() {
+                        if let Err(error) = workspace::preserve_reviewed_output(
+                            &app.cfg.project.repo,
+                            &app.state_dir,
+                            &current,
+                            &app.db,
+                        )
+                        .await
+                        {
+                            return app.db.finish_live_objective_task(
+                                task.id,
+                                "blocked",
+                                &format!("Could not preserve reviewed task output: {error:#}"),
+                                true,
+                            );
+                        }
+                        app.db
+                            .event(Some(task.id), "Reviewed objective task output preserved")?;
+                    }
+                    app.db
+                        .finish_live_objective_task(task.id, "completed", &summary, false)
+                }
+                provider::Outcome::Retry(summary) => {
+                    let another =
+                        config::route(&app.profile, &task.role, task.attempts + 1, false).is_some();
+                    app.db.finish_live_objective_task(
+                        task.id,
+                        if another { "queued" } else { "failed" },
+                        &summary,
+                        false,
+                    )
+                }
+                provider::Outcome::Interrupted(summary) => {
+                    app.db
+                        .finish_live_objective_task(task.id, "interrupted", &summary, true)
+                }
+                provider::Outcome::Infrastructure(summary) => app
+                    .db
+                    .finish_live_objective_task(task.id, "blocked", &summary, true),
+                provider::Outcome::Blocked(summary) => app
+                    .db
+                    .finish_live_objective_task(task.id, "blocked", &summary, false),
+            };
+        }
         return match result {
             provider::Outcome::Review(_) => app.db.finish_mock_objective(task.id),
             _ => {
@@ -2414,6 +2704,7 @@ mod lab_dashboard_tests {
             integration_lock: Arc::new(tokio::sync::Mutex::new(())),
             dispatch_lock: Arc::new(Mutex::new(())),
             wake: Arc::new(tokio::sync::Notify::new()),
+            capacity: Arc::new(registry::Capacity::new(4)),
         }
     }
 

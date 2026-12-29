@@ -1,4 +1,78 @@
-# Live objective execution — prerequisite and current boundary
+# Live objective execution
+
+## Run a fixed plan with the existing Codex worker
+
+Multi-task objectives can run in live development mode through the same Codex
+worker used for existing live tasks. Set `provider.mode = "codex"`, configure
+the project repository and model IDs, then start Excude with `--live`. In the
+Objectives view, import a version 1 plan JSON. The import is stored paused; use
+the project or factory resume control to dispatch it. Each task uses the
+configured builder, host verification gates and independent reviewer. For
+objective tasks, Excude runs at least one independent review even when the
+profile's ordinary `review_rounds` is zero.
+
+Plan imports are bounded by the selected project configuration: task roles,
+dependencies, budgets and retry limits are validated, and the plan cannot
+provide shell commands or permissions. A live plan must have one terminal task
+that joins all dependencies and an unconditional configured gate for that
+terminal task's role. This lets the final reviewed branch contain the accepted
+outputs of its dependencies. Reviewed objective branches remain separate from
+the repository's main branch while tasks progress. The final integration gates
+run on a staged candidate, and main is updated only after the operator accepts
+the completed objective with a bounded decision. Rejecting records the
+decision and leaves the reviewed branches available for inspection.
+
+The sample `profiles/native/profile.toml` has no gates, so it is intentionally
+not sufficient for live objective plans. Add the project's real test or
+verification commands to its profile before importing a plan; the importer
+will refuse a final task without a matching unconditional gate.
+
+This workflow uses Excude's existing development-mode worker and configured
+host commands. It does not claim hostile-code containment, protected approval
+identity, or Arx integration. Use it only with repositories and gate scripts
+appropriate for the existing live Codex development workflow. The separate
+read-only objective preflight below evaluates a stronger backend conformance
+path; it is not a prerequisite for this fixed-plan workflow.
+
+## Review loops and bounded collaboration
+
+After implementation and configured host gates, objective and feature builds
+receive a correctness/test review followed by a separate security review.
+Actionable findings return to the builder within the profile's review and
+task-attempt budgets. Findings have persistent IDs, scoped to the task and
+review stage. A later pass must explicitly resolve open IDs after checking the
+current code. Exhausted budgets or blocked reviews escalate.
+
+An imported plan can opt into agent-proposed follow-ups with
+`"max_followups": 8, "max_depth": 2`. Both default to zero. The allowed roles
+are the roles present in the approved plan. A passing correctness reviewer
+can propose bounded child tasks with dependencies on existing objective tasks.
+The runtime validates scope and budgets, requires the origin as a dependency,
+and adds accepted children to the queued final integration task. Follow-ups
+are unavailable once that final task starts or when the origin is the final
+task. The scheduler dispatches ready tasks in parallel within existing limits.
+The ordinary single-feature workflow does not yet create multi-task plans.
+
+For a starting plan, open Objectives and choose **Draft a collaborative
+objective**. Enter the objective, acceptance criteria and roles, then prepare
+the editable plan. Inspect it before importing. The generated plan contains
+an implementation task and a final verification task. Pause factory dispatch
+before import, then resume the imported objective and factory when ready.
+The final role must have an unconditional configured host gate. The allowed
+roles are those used in the plan, so add any intended specialist tasks to
+the plan before import.
+
+Builders and reviewers can share advisory notes on the objective board.
+Notes and proposals cannot change permissions, execute commands or approve
+integration. They are scoped to the objective and displayed in its view.
+The security review is model-based and supplements configured host gates.
+It does not establish containment or replace a dedicated security audit.
+
+The Objectives and Feature objectives views show recorded CLI calls and
+combined elapsed agent time by stage. Timing is in whole seconds and can
+exceed wall time when calls overlap. Runs predating structured recording
+are absent. Interrupted runs without an end time are counted as incomplete.
+No token or billing estimate is inferred from elapsed time.
 
 ## Delivered
 
@@ -16,7 +90,7 @@ dispatch. Cancellation and deadline expiry prevent further scheduling and
 discard returning mock results. They do not terminate an active process.
 There is no live process termination guarantee.
 
-## Read-only preflight
+## Read-only backend preflight
 
 Run from the factory root with a configuration pointing at the intended Git
 repository and profile.
@@ -35,9 +109,11 @@ untracked files. Unsupported paths, symlinks, submodules, missing blobs and
 oversized trees produce a source snapshot error. Git capture needs Git with
 `--no-lazy-fetch` support.
 
-Plan preflight starts no VM, worker, gate or approval. A valid draft still
-exits nonzero because live execution remains blocked. The digest identifies
-the draft input. It grants no authority.
+Plan preflight starts no VM, worker, gate or approval. A valid draft reports
+`execution_ready: false` because this diagnostic path describes the separate
+qualified backend capabilities. The digest identifies the draft input. It
+grants no authority and does not block the fixed-plan development workflow
+described above.
 
 Example plan shape, with the repository replaced by the exact configured
 absolute repository path.
@@ -103,7 +179,8 @@ cargo run -- --config config/factory.toml --check-objective-plan /absolute/path/
 
 The check proves the pinned executor and host connection for the diagnostic.
 Authenticated model turns, a project build image, protected approvals, and
-return and verification of model-produced changes remain separate prerequisites.
+return and verification of model-produced changes remain separate prerequisites
+for that stronger backend path.
 
 ## Stage a returned candidate for review
 

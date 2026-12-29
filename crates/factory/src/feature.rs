@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Spec {
     pub revision: i64,
     pub approved: bool,

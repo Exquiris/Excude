@@ -1,8 +1,11 @@
 # Trusted worker boundary — implementation and qualification
 
-27 December 2026. **Live objective execution remains blocked.** The changes
-establish protocol checks and a synthetic evidence path. No backend has been
-qualified for live objectives.
+27 December 2026. This is a historical security-boundary assessment. Its
+statement that all live objective dispatch is blocked predates the fixed-plan
+development workflow now described in [Live objective execution](LIVE-OBJECTIVE-EXECUTION.md).
+That newer path uses the existing trusted-project Codex worker. It does not
+qualify worker containment, protected approval identity, or the stronger
+backend described by this assessment.
 
 ## Implemented
 
@@ -21,9 +24,10 @@ qualified for live objectives.
   guest checked them and the launcher stopped. This covers source input and
   excludes uncommitted files, high-privilege operations, returned changes and
   worker qualification. [Objective source transfer](LIVE-OBJECTIVE-EXECUTION.md#verify-source-transfer-to-the-vm)
-- Objective tasks are forbidden from running host verification gates. The
-  existing legacy workflow retains its prior behavior. Live objective dispatch
-  is still blocked before worktree preparation.
+- The preflight backend does not advertise the security capabilities listed in
+  `backend.rs`. The fixed-plan development workflow separately uses configured
+  host gates through the same live Codex path as legacy tasks; those gates can
+  execute repository-controlled code with host privileges.
 
 ## Authority assessment
 

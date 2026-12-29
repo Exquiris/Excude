@@ -21,9 +21,17 @@ pub struct Plan {
     pub max_workers: usize,
     pub max_attempts: usize,
     pub timeout_secs: u64,
+    /// Optional bounds for follow-up tasks proposed during independent review.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_followups: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_depth: usize,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub write_paths: BTreeSet<String>,
     pub tasks: Vec<PlanTask>,
+}
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +54,9 @@ pub fn validate(plan: &Plan, cfg: &Config, profile: &Profile) -> Result<Vec<Stri
         || !(1..=cfg.budget.max_concurrent_agents).contains(&plan.max_workers)
         || !(1..=5).contains(&plan.max_attempts)
         || !(1..=86400).contains(&plan.timeout_secs)
+        || plan.max_followups > 32
+        || plan.max_depth > 4
+        || (plan.max_followups == 0) != (plan.max_depth == 0)
         || plan.tasks.is_empty()
         || plan.tasks.len() > 64
     {

@@ -1,5 +1,4 @@
-//! Mock-only objective contracts. Worker identity is supplied by the runtime,
-//! never by a request body. No live provider may enter this path.
+//! Bounded objective graphs and their durable execution state.
 use crate::{config::Profile, db::Db};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -56,9 +55,10 @@ fn bounded(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max
 }
 impl Contract {
-    fn validate(&self, repo: &str, profile: &Profile, role: &str) -> Result<()> {
+    fn validate(&self, repo: &str, profile: &Profile, role: &str, provider: &str) -> Result<()> {
         if self.version != 1
-            || self.provider != "mock"
+            || self.provider != provider
+            || !["mock", "codex"].contains(&self.provider.as_str())
             || self.repository != repo
             || !self.independent_review
             || !(1..=16).contains(&self.max_workers)
@@ -78,7 +78,7 @@ impl Contract {
                 .any(|r| !profile.roles.contains(r) || profile.approval_roles.contains(r))
             || !self.roles.contains(&role.to_string())
         {
-            bail!("invalid mock execution contract");
+            bail!("invalid objective execution contract");
         }
         Ok(())
     }
@@ -120,8 +120,8 @@ impl Db {
         Ok(())
     }
 
-    /// Import a fixed graph into the mock objective lifecycle. This never
-    /// grants live authority and creates no runnable objective on import.
+    /// Import a fixed graph. It remains paused until an operator reviews and
+    /// explicitly resumes it.
     pub fn import_mock_plan(
         &self,
         plan: &crate::objective_plan::Plan,
@@ -131,6 +131,55 @@ impl Db {
         if cfg.provider.mode != "mock" || profile.manifest_required {
             bail!("fixed objective import requires non-manifest mock mode");
         }
+        self.import_plan(plan, cfg, profile)
+    }
+
+    pub fn import_live_plan(
+        &self,
+        plan: &crate::objective_plan::Plan,
+        cfg: &crate::config::Config,
+        profile: &Profile,
+    ) -> Result<Value> {
+        if cfg.provider.mode != "codex" || profile.mock_only || profile.manifest_required {
+            bail!("live objective import requires a supported Codex project profile");
+        }
+        // A single terminal branch gives the final review one complete tree to
+        // verify and lets the operator accept the objective in one integration.
+        let referenced: std::collections::BTreeSet<_> = plan
+            .tasks
+            .iter()
+            .flat_map(|task| task.depends_on.iter())
+            .collect();
+        let terminals = plan
+            .tasks
+            .iter()
+            .filter(|task| !referenced.contains(&task.key))
+            .count();
+        if terminals != 1 {
+            bail!("a live objective plan must converge on one final task that includes all planned work");
+        }
+        let final_task = plan
+            .tasks
+            .iter()
+            .find(|task| !referenced.contains(&task.key))
+            .context("live objective final task is missing")?;
+        if !profile.gates.iter().any(|gate| {
+            gate.when_exists.is_none()
+                && (gate.roles.is_empty() || gate.roles.contains(&final_task.role))
+        }) {
+            bail!(
+                "the final live objective task needs an unconditional configured verification gate"
+            );
+        }
+        self.import_plan(plan, cfg, profile)
+    }
+
+    fn import_plan(
+        &self,
+        plan: &crate::objective_plan::Plan,
+        cfg: &crate::config::Config,
+        profile: &Profile,
+    ) -> Result<Value> {
         let order = crate::objective_plan::validate(plan, cfg, profile)?;
         let roles: Vec<String> = plan
             .tasks
@@ -144,16 +193,16 @@ impl Db {
             repository: plan.repository.clone(),
             roles,
             models: vec!["luna".into(), "sol".into(), "astra".into()],
-            provider: "mock".into(),
+            provider: cfg.provider.mode.clone(),
             max_workers: plan.max_workers,
-            max_followups: 0,
-            max_depth: 0,
+            max_followups: plan.max_followups,
+            max_depth: plan.max_depth,
             max_attempts: plan.max_attempts,
             timeout_secs: plan.timeout_secs,
             independent_review: true,
         };
         for task in &plan.tasks {
-            contract.validate(&plan.repository, profile, &task.role)?;
+            contract.validate(&plan.repository, profile, &task.role, &cfg.provider.mode)?;
         }
         let digest = crate::manifest::digest(&serde_json::to_vec(plan)?);
         let mut conn = self.0.lock().unwrap();
@@ -175,7 +224,7 @@ impl Db {
         if let Some((id, raw)) = existing {
             return Ok(
                 json!({"id":id,"task_ids":serde_json::from_str::<Value>(&raw)?,
-                "digest":digest,"reused":true,"execution":"mock_only"}),
+                "digest":digest,"reused":true,"execution":cfg.provider.mode}),
             );
         }
         tx.execute(
@@ -184,7 +233,7 @@ impl Db {
         let id = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO objective_contract_versions(objective_id,revision,contract,reason)
-            VALUES (?1,1,?2,'Initial fixed mock plan')",
+            VALUES (?1,1,?2,'Initial fixed plan')",
             params![id, serde_json::to_string(&contract)?],
         )?;
         let ids = insert_plan_tasks(&tx, id, plan, order)?;
@@ -196,15 +245,22 @@ impl Db {
             "INSERT INTO objective_events(objective_id,kind,detail) VALUES (?1,'plan_imported',?2)",
             params![
                 id,
-                format!("Mock fixed plan {digest}; local API identity unverified")
+                format!(
+                    "Fixed {} plan {digest}; local API identity unverified",
+                    cfg.provider.mode
+                )
             ],
         )?;
         tx.commit()?;
-        Ok(json!({"id":id,"task_ids":ids,"digest":digest,"reused":false,"execution":"mock_only"}))
+        Ok(
+            json!({"id":id,"task_ids":ids,"digest":digest,"reused":false,"execution":cfg.provider.mode}),
+        )
     }
 
     pub fn start_objective(&self, start: Start, repo: &str, profile: &Profile) -> Result<i64> {
-        start.contract.validate(repo, profile, &start.role)?;
+        start
+            .contract
+            .validate(repo, profile, &start.role, "mock")?;
         if !bounded(&start.title, 200)
             || !bounded(&start.objective, 32000)
             || !bounded(&start.acceptance, 16000)
@@ -247,6 +303,164 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Follow-ups are permitted only for an active, explicitly bounded live
+    /// objective with a final task that has not started. The final task remains
+    /// the single integration branch and depends on every accepted follow-up.
+    pub fn live_followup_context(&self, task: i64) -> Result<Option<String>> {
+        let conn = self.0.lock().unwrap();
+        let row: Option<(i64, String, i64)> = conn.query_row(
+            "SELECT o.id,o.contract,x.depth FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id
+             WHERE x.task_id=?1 AND o.status='active' AND json_extract(o.contract,'$.provider')='codex'",
+            [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((id, raw, depth)) = row else {
+            return Ok(None);
+        };
+        let contract: Contract = serde_json::from_str(&raw)?;
+        if depth as usize >= contract.max_depth || contract.max_followups == 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT t.id,t.title,t.status,t.dependencies FROM tasks t JOIN objective_tasks x ON x.task_id=t.id
+             WHERE x.objective_id=?1 ORDER BY t.id")?;
+        let rows = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let dependencies: std::collections::BTreeSet<i64> = rows
+            .iter()
+            .map(|r| serde_json::from_str::<Vec<i64>>(&r.3))
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let terminals: Vec<_> = rows
+            .iter()
+            .filter(|r| !dependencies.contains(&r.0))
+            .collect();
+        if terminals.len() != 1 || terminals[0].0 == task || terminals[0].2 != "queued" {
+            return Ok(None);
+        }
+        Ok(Some(json!({"origin":task,"final_task":terminals[0].0,"roles":contract.roles,
+            "tasks":rows.iter().map(|r| json!({"id":r.0,"title":r.1,"status":r.2})).collect::<Vec<_>>()}).to_string()))
+    }
+
+    /// Shared context is advisory. Notes cannot authorize tasks or change the contract.
+    pub fn agent_board_context(&self, task: i64) -> Result<Option<String>> {
+        let conn = self.0.lock().unwrap();
+        let objective: Option<i64> = conn.query_row(
+            "SELECT o.id FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id
+             WHERE x.task_id=?1 AND o.status='active' AND json_extract(o.contract,'$.provider')='codex'",
+            [task], |r| r.get(0)).optional()?;
+        let Some(id) = objective else { return Ok(None) };
+        let mut tasks = conn.prepare(
+            "SELECT t.id,t.title,t.role,t.status FROM tasks t JOIN objective_tasks x ON x.task_id=t.id
+             WHERE x.objective_id=?1 ORDER BY t.id LIMIT 96")?;
+        let tasks = tasks.query_map([id], |r| Ok(json!({"id":r.get::<_,i64>(0)?,
+            "title":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut notes = conn.prepare(
+            "SELECT task_id,author,body FROM objective_messages WHERE objective_id=?1
+             AND author LIKE 'agent:%' ORDER BY id DESC LIMIT 12",
+        )?;
+        let notes = notes
+            .query_map([id], |r| {
+                Ok(json!({"task":r.get::<_,Option<i64>>(0)?,
+            "author":r.get::<_,String>(1)?,"note":r.get::<_,String>(2)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(json!({"tasks":tasks,"notes":notes}).to_string()))
+    }
+
+    pub fn record_agent_notes(&self, task: i64, stage: &str, notes: &[String]) -> Result<()> {
+        if notes.len() > 4 || notes.iter().any(|n| !bounded(n, 800)) {
+            bail!("invalid agent notes");
+        }
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id: i64 = tx.query_row(
+            "SELECT o.id FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id
+             JOIN tasks t ON t.id=x.task_id WHERE x.task_id=?1 AND t.status='running'
+             AND o.status='active' AND json_extract(o.contract,'$.provider')='codex'",
+            [task],
+            |r| r.get(0),
+        )?;
+        for note in notes {
+            let note = crate::manifest::redact(note);
+            let author = format!("agent:{stage}");
+            tx.execute("INSERT INTO objective_messages(objective_id,task_id,author,kind,body)
+                SELECT ?1,?2,?3,'finding',?4 WHERE NOT EXISTS
+                (SELECT 1 FROM objective_messages WHERE objective_id=?1 AND task_id=?2 AND author=?3 AND body=?4)",
+                params![id,task,author,note])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_live_followups(&self, task: i64, proposals: &[Proposal]) -> Result<()> {
+        if proposals.len() > 8 {
+            bail!("too many follow-up proposals in one review");
+        }
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (id, raw, depth): (i64, String, i64) = tx.query_row(
+            "SELECT o.id,o.contract,x.depth FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id
+             JOIN tasks t ON t.id=x.task_id WHERE x.task_id=?1 AND o.status='active'
+             AND t.status='running' AND json_extract(o.contract,'$.provider')='codex'",
+            [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let contract: Contract = serde_json::from_str(&raw)?;
+        let mut stmt = tx.prepare(
+            "SELECT t.id,t.status,t.dependencies FROM tasks t JOIN objective_tasks x ON x.task_id=t.id
+             WHERE x.objective_id=?1")?;
+        let rows = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let dependencies: std::collections::BTreeSet<i64> = rows
+            .iter()
+            .map(|r| serde_json::from_str::<Vec<i64>>(&r.2))
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let terminals: Vec<_> = rows
+            .iter()
+            .filter(|r| !dependencies.contains(&r.0))
+            .collect();
+        if terminals.len() != 1 || terminals[0].0 == task || terminals[0].1 != "queued" {
+            bail!("follow-ups require a queued final integration task");
+        }
+        let terminal = terminals[0].0;
+        let mut terminal_deps: Vec<i64> = serde_json::from_str(&terminals[0].2)?;
+        for proposal in proposals {
+            // A child must follow its originating task and cannot depend on the
+            // final task, which will itself depend on the child.
+            if !proposal.dependencies.contains(&task) || proposal.dependencies.contains(&terminal) {
+                bail!("follow-up must depend on its origin and cannot depend on the final task");
+            }
+            if let Some(child) = insert_proposal(&tx, id, task, depth, &contract, proposal)? {
+                terminal_deps.push(child);
+            }
+        }
+        tx.execute(
+            "UPDATE tasks SET dependencies=?2 WHERE id=?1 AND status='queued'",
+            params![terminal, serde_json::to_string(&terminal_deps)?],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn managed_tasks(&self) -> Result<BTreeMap<i64, i64>> {
@@ -399,6 +613,109 @@ impl Db {
         Ok(())
     }
 
+    /// A live fixed-plan task is accepted only after the real provider path has
+    /// run its configured gates and independent reviewer. No mock proposals or
+    /// simulated evidence are generated here.
+    pub fn finish_live_objective_task(
+        &self,
+        task_id: i64,
+        status: &str,
+        summary: &str,
+        refund: bool,
+    ) -> Result<()> {
+        if !["completed", "queued", "blocked", "failed", "interrupted"].contains(&status) {
+            bail!("invalid live objective task result");
+        }
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (objective, objective_status, contract_raw): (i64, String, String) = tx.query_row(
+            "SELECT o.id,o.status,o.contract FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id WHERE x.task_id=?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let contract: Contract = serde_json::from_str(&contract_raw)?;
+        let objective_is_active = objective_status == "active";
+        let attempts: usize =
+            tx.query_row("SELECT attempts FROM tasks WHERE id=?1", [task_id], |row| {
+                row.get(0)
+            })?;
+        let exhausted_retry = status == "queued" && attempts >= contract.max_attempts;
+        let stored_status = if !objective_is_active && status == "completed" {
+            "interrupted"
+        } else if exhausted_retry {
+            "failed"
+        } else {
+            status
+        };
+        let stored_summary = if exhausted_retry {
+            format!("Objective attempt limit reached: {summary}")
+        } else if objective_is_active {
+            summary.to_owned()
+        } else {
+            "Objective stopped before this task output could be accepted".to_owned()
+        };
+        let changed = tx.execute(
+            "UPDATE tasks SET status=?2,summary=?3,attempts=MAX(0,attempts-?4) WHERE id=?1 AND status='running'",
+            params![task_id,stored_status,crate::manifest::redact(&stored_summary),refund],
+        )?;
+        if changed != 1 {
+            bail!("objective task is no longer running");
+        }
+        tx.execute(
+            "INSERT INTO events(task_id,message) VALUES (?1,?2)",
+            params![
+                task_id,
+                crate::manifest::redact(&format!("{stored_status}: {stored_summary}"))
+            ],
+        )?;
+        if objective_is_active && stored_status == "completed" {
+            tx.execute(
+                "INSERT INTO events(task_id,message) VALUES (?1,'Accepted objective task output after verification and independent review')",
+                [task_id],
+            )?;
+            let unfinished: i64 = tx.query_row(
+                "SELECT count(*) FROM tasks t JOIN objective_tasks x ON x.task_id=t.id WHERE x.objective_id=?1 AND t.status!='completed'",
+                [objective],
+                |row| row.get(0),
+            )?;
+            if unfinished == 0 {
+                tx.execute(
+                    "UPDATE objectives SET status='ready' WHERE id=?1 AND status='active'",
+                    [objective],
+                )?;
+                tx.execute(
+                    "INSERT INTO objective_events(objective_id,kind,detail) VALUES (?1,'verification_ready','All planned tasks passed their configured verification and independent review')",
+                    [objective],
+                )?;
+            }
+        } else if objective_is_active && stored_status != "queued" {
+            tx.execute(
+                "UPDATE objectives SET status='escalated' WHERE id=?1 AND status='active'",
+                [objective],
+            )?;
+            tx.execute(
+                "INSERT INTO objective_events(objective_id,kind,detail) VALUES (?1,'task_blocked',?2)",
+                params![objective, format!("Task #{task_id} ended {stored_status}")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_live_integration(&self, objective: i64, action: &str) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        let kind = match action {
+            "accept" => "integration_accepted",
+            "reject" => "integration_rejected",
+            _ => bail!("invalid live objective integration decision"),
+        };
+        conn.execute(
+            "INSERT INTO objective_events(objective_id,kind,detail) VALUES (?1,?2,'Operator decision recorded via local dashboard')",
+            params![objective, kind],
+        )?;
+        Ok(())
+    }
+
     /// Mock-only operator amendment. Historical versions and rejected proposals
     /// remain visible. Reconsideration is explicit and revalidates the proposal.
     pub fn amend_objective(
@@ -430,7 +747,7 @@ impl Db {
         if !["paused", "escalated"].contains(&status.as_str()) {
             bail!("pause or escalate the objective before amending");
         }
-        contract.validate(repo, profile, &root_role)?;
+        contract.validate(repo, profile, &root_role, "mock")?;
         let running: i64 = tx.query_row("SELECT count(*) FROM tasks t JOIN objective_tasks x ON x.task_id=t.id WHERE x.objective_id=?1 AND t.status='running'",[id],|r|r.get(0))?;
         if running != 0 {
             bail!("wait for running workers to finish");
@@ -504,6 +821,38 @@ impl Db {
                 r.get(0)
             })
             .context("objective not found")?;
+        if action == "retry" {
+            if status != "escalated" {
+                bail!("only an escalated objective can retry failed tasks");
+            }
+            let contract_raw: String =
+                tx.query_row("SELECT contract FROM objectives WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            let contract: Contract = serde_json::from_str(&contract_raw)?;
+            let running: i64 = tx.query_row(
+                "SELECT count(*) FROM tasks t JOIN objective_tasks x ON x.task_id=t.id WHERE x.objective_id=?1 AND t.status='running'",
+                [id],
+                |r| r.get(0),
+            )?;
+            if running != 0 {
+                bail!("wait for running objective tasks to stop before retrying");
+            }
+            let changed = tx.execute(
+                "UPDATE tasks SET status='queued' WHERE status IN ('blocked','failed','interrupted') AND attempts < ?2 AND id IN (SELECT task_id FROM objective_tasks WHERE objective_id=?1)",
+                params![id, contract.max_attempts],
+            )?;
+            if changed == 0 {
+                bail!("no failed objective task has retry attempts remaining");
+            }
+            tx.execute("UPDATE objectives SET status='active' WHERE id=?1", [id])?;
+            tx.execute(
+                "INSERT INTO objective_events(objective_id,kind,detail) VALUES (?1,'retry','Operator queued eligible failed tasks for retry')",
+                [id],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         let next = match (status.as_str(), action) {
             ("active", "pause") => "paused",
             ("paused", "resume") => {
@@ -608,7 +957,13 @@ impl Db {
         for row in rows {
             let (id, title, contract, status, created, decision) = row?;
             let mut q = conn.prepare("SELECT t.id,t.title,t.status,x.depth,x.parent_id,t.role,t.attempts,t.model,t.dependencies,t.summary FROM objective_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.objective_id=?1 ORDER BY t.id")?;
-            let tasks = q.query_map([id],|r| Ok(json!({"id":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"depth":r.get::<_,i64>(3)?,"parent":r.get::<_,Option<i64>>(4)?,"role":r.get::<_,String>(5)?,"attempts":r.get::<_,i64>(6)?,"model":r.get::<_,Option<String>>(7)?,"dependencies":serde_json::from_str::<Value>(&r.get::<_,String>(8)?).unwrap_or(Value::Null),"summary":r.get::<_,Option<String>>(9)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut tasks = q.query_map([id],|r| Ok(json!({"id":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"depth":r.get::<_,i64>(3)?,"parent":r.get::<_,Option<i64>>(4)?,"role":r.get::<_,String>(5)?,"attempts":r.get::<_,i64>(6)?,"model":r.get::<_,Option<String>>(7)?,"dependencies":serde_json::from_str::<Value>(&r.get::<_,String>(8)?).unwrap_or(Value::Null),"summary":r.get::<_,Option<String>>(9)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for task in &mut tasks {
+                if let Some(task_id) = task["id"].as_i64() {
+                    task["current_stage"] =
+                        json!(crate::observability::current_task_stage(&conn, task_id)?);
+                }
+            }
             let mut q = conn.prepare("SELECT origin,status,reason,task_id,body,id FROM proposals WHERE objective_id=?1 ORDER BY id")?;
             let proposals = q.query_map([id],|r| Ok(json!({"origin":r.get::<_,i64>(0)?,"status":r.get::<_,String>(1)?,"reason":r.get::<_,String>(2)?,"task_id":r.get::<_,Option<i64>>(3)?,"body":r.get::<_,String>(4)?,"id":r.get::<_,i64>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut q = conn.prepare("SELECT kind,detail,created FROM objective_events WHERE objective_id=?1 ORDER BY id")?;
@@ -618,16 +973,27 @@ impl Db {
             let mut q = conn.prepare("SELECT revision,contract,reason,created FROM objective_contract_versions WHERE objective_id=?1 ORDER BY revision")?;
             let versions = q.query_map([id],|r| Ok(json!({"revision":r.get::<_,i64>(0)?,"contract":serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or(Value::Null),"reason":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let running = tasks.iter().filter(|t| t["status"] == "running").count();
-            let mut objective = json!({"id":id,"title":title,"contract":serde_json::from_str::<Value>(&contract)?,"status":status,"created":created,"decision":decision,"tasks":tasks,"proposals":proposals,"events":events,"messages":messages,"contract_versions":versions,"simulated":true,
+            let task_ids: Vec<i64> = tasks.iter().filter_map(|t| t["id"].as_i64()).collect();
+            let agent_stats = crate::observability::agent_stats(&conn, &task_ids)?;
+            let findings = crate::review::findings(&conn, &task_ids)?;
+            let contract_value: Value = serde_json::from_str(&contract)?;
+            let execution = contract_value["provider"].as_str().unwrap_or("mock");
+            let mut objective = json!({"id":id,"title":title,"contract":contract_value,"status":status,"created":created,"decision":decision,"tasks":tasks,"proposals":proposals,"events":events,"messages":messages,"contract_versions":versions,"simulated":execution == "mock","execution":execution,
+                "agent_stats":agent_stats,
+                "review_findings":findings,
                 "running_workers":running,"scheduling_enabled":status == "active",
                 "stop_pending":matches!(status.as_str(),"cancelled"|"escalated") && running > 0,
-                "stop_semantics":"Pause prevents new scheduling. Cancellation and expiry do not terminate running workers; mock results are discarded when they return."});
+                "stop_semantics":if execution == "mock" { "Pause prevents new scheduling. Cancellation and expiry do not terminate running workers; mock results are discarded when they return." } else { "Pause prevents new scheduling. Cancellation and expiry do not terminate a running Codex worker; its result is recorded as interrupted and is not accepted." }});
             if let Some(delivery) = crate::delivery::view(&conn, id)? {
                 objective["delivery"] = delivery;
             }
             out.push(objective);
         }
-        Ok(json!({"objectives":out,"authority":"local_api_unverified","execution":"mock_only"}))
+        let execution = out
+            .first()
+            .and_then(|objective| objective["execution"].as_str())
+            .unwrap_or("mock");
+        Ok(json!({"objectives":out,"authority":"local_api_unverified","execution":execution}))
     }
 }
 
@@ -674,7 +1040,13 @@ fn insert_proposal(
     depth: i64,
     c: &Contract,
     p: &Proposal,
-) -> Result<()> {
+) -> Result<Option<i64>> {
+    let mut sanitized = p.clone();
+    sanitized.title = crate::manifest::redact(&sanitized.title);
+    sanitized.reason = crate::manifest::redact(&sanitized.reason);
+    sanitized.outcome = crate::manifest::redact(&sanitized.outcome);
+    sanitized.acceptance = crate::manifest::redact(&sanitized.acceptance);
+    let p = &sanitized;
     // Stable normalized title and outcome prevent exact equivalent duplicates.
     let key = format!(
         "{}|{}",
@@ -687,7 +1059,7 @@ fn insert_proposal(
         |r| r.get(0),
     )?;
     if duplicate {
-        return Ok(());
+        return Ok(None);
     }
     let count: i64 = tx.query_row(
         "SELECT count(*) FROM objective_tasks WHERE objective_id=?1 AND depth>0",
@@ -705,6 +1077,12 @@ fn insert_proposal(
         || !bounded(&p.acceptance, 16000)
         || p.evidence.is_empty()
         || p.evidence.len() > 8
+        || p.dependencies.len() > 64
+        || p.dependencies
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != p.dependencies.len()
         || p.evidence.iter().any(|e| e != &format!("task:{origin}"))
     {
         error = Some("invalid proposal or evidence");
@@ -722,7 +1100,7 @@ fn insert_proposal(
         }
     }
     let body = json!({"title":p.title,"reason":p.reason,"outcome":p.outcome,"acceptance":p.acceptance,"role":p.role,"dependencies":p.dependencies,"evidence":p.evidence});
-    // Only the mock fixture currently supplies proposals. Never execute text.
+    // Proposal text is stored as task data. It never becomes a host command.
     tx.execute("INSERT INTO proposals(objective_id,origin,fingerprint,body,status,reason) VALUES (?1,?2,?3,?4,?5,?6)",
         params![id,origin,key,body.to_string(),if error.is_some() {"rejected"} else {"accepted"},error.unwrap_or("validated")])?;
     let proposal = tx.last_insert_rowid();
@@ -738,8 +1116,9 @@ fn insert_proposal(
             "UPDATE proposals SET task_id=?2 WHERE id=?1",
             params![proposal, task],
         )?;
+        return Ok(Some(task));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -794,6 +1173,152 @@ mod tests {
             db.finish_mock_objective(task).unwrap();
         }
         assert_eq!(db.objectives().unwrap()["objectives"][0]["status"], "ready");
+    }
+
+    #[test]
+    fn live_fixed_plan_advances_only_after_real_review_result_is_recorded() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut cfg, mut profile, _) =
+            crate::config::load(&root, Path::new("config/factory.toml"))?;
+        cfg.provider.mode = "codex".into();
+        profile.gates = vec![crate::config::Gate {
+            name: "Objective final verification".into(),
+            roles: vec!["qa".into()],
+            program: "true".into(),
+            args: vec![],
+            when_exists: None,
+        }];
+        let db = Db::open(Path::new(":memory:"))?;
+        db.set_paused(true)?;
+        let plan: crate::objective_plan::Plan = serde_json::from_value(json!({
+            "version":1,"title":"Live dependent graph","repository":cfg.project.repo,
+            "max_workers":2,"max_attempts":2,"timeout_secs":600,
+            "tasks":[
+                {"key":"build","title":"Build","role":"native","objective":"Build","acceptance":"Pass"},
+                {"key":"verify","title":"Verify","role":"qa","objective":"Verify","acceptance":"Pass","depends_on":["build"]}
+            ]
+        }))?;
+        let imported = db.import_live_plan(&plan, &cfg, &profile)?;
+        let objective_id = imported["id"].as_i64().unwrap();
+        let build = imported["task_ids"]["build"].as_i64().unwrap();
+        let verify = imported["task_ids"]["verify"].as_i64().unwrap();
+        assert_eq!(db.objectives()?["objectives"][0]["execution"], "codex");
+        assert_eq!(db.objectives()?["objectives"][0]["simulated"], false);
+        assert!(db.objective_dispatch(build, Some("luna")).is_err());
+        db.objective_action(objective_id, "resume", None)?;
+        db.set_paused(false)?;
+        assert!(db.objective_dispatch(build, Some("luna")).is_ok());
+        assert!(db.claim(build, "gpt-6-luna")?);
+        db.finish_live_objective_task(build, "completed", "Real reviewer passed", false)?;
+        assert_eq!(
+            db.get(build)?.summary.as_deref(),
+            Some("Real reviewer passed")
+        );
+        assert_eq!(db.objectives()?["objectives"][0]["status"], "active");
+        assert!(db.objective_dispatch(verify, Some("luna")).is_ok());
+        assert!(db.claim(verify, "gpt-6-luna")?);
+        db.finish_live_objective_task(verify, "blocked", "Reviewer needs corrections", false)?;
+        assert_eq!(db.objectives()?["objectives"][0]["status"], "escalated");
+        db.objective_action(objective_id, "retry", None)?;
+        assert_eq!(db.get(verify)?.status, "queued");
+        assert!(db.claim(verify, "gpt-6-luna")?);
+        db.finish_live_objective_task(verify, "completed", "Final reviewer passed", false)?;
+        assert_eq!(db.objectives()?["objectives"][0]["status"], "ready");
+        assert!(db
+            .events(Some(build))?
+            .iter()
+            .any(|event| event.message.starts_with("Accepted objective task output")));
+        Ok(())
+    }
+
+    #[test]
+    fn live_plan_rejects_multiple_unjoined_outputs() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut cfg, profile, _) = crate::config::load(&root, Path::new("config/factory.toml"))?;
+        cfg.provider.mode = "codex".into();
+        let db = Db::open(Path::new(":memory:"))?;
+        db.set_paused(true)?;
+        let plan: crate::objective_plan::Plan = serde_json::from_value(json!({
+            "version":1,"title":"Unjoined graph","repository":cfg.project.repo,
+            "max_workers":2,"max_attempts":2,"timeout_secs":600,
+            "tasks":[
+                {"key":"a","title":"A","role":"native","objective":"A","acceptance":"Pass"},
+                {"key":"b","title":"B","role":"qa","objective":"B","acceptance":"Pass"}
+            ]
+        }))?;
+        assert!(db.import_live_plan(&plan, &cfg, &profile).is_err());
+        assert!(db.list()?.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn live_followups_are_bounded_and_join_the_final_task() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut cfg, mut profile, _) =
+            crate::config::load(&root, Path::new("config/factory.toml"))?;
+        cfg.provider.mode = "codex".into();
+        profile.gates = vec![crate::config::Gate {
+            name: "Final verification".into(),
+            roles: vec!["qa".into()],
+            program: "true".into(),
+            args: vec![],
+            when_exists: None,
+        }];
+        let db = Db::open(Path::new(":memory:"))?;
+        db.set_paused(true)?;
+        let plan: crate::objective_plan::Plan = serde_json::from_value(json!({
+            "version":1,"title":"Follow-up graph","repository":cfg.project.repo,
+            "max_workers":2,"max_attempts":2,"timeout_secs":600,
+            "max_followups":1,"max_depth":1,
+            "tasks":[
+                {"key":"build","title":"Build","role":"native","objective":"Build","acceptance":"Pass"},
+                {"key":"verify","title":"Verify","role":"qa","objective":"Verify","acceptance":"Pass","depends_on":["build"]}
+            ]
+        }))?;
+        let imported = db.import_live_plan(&plan, &cfg, &profile)?;
+        let objective = imported["id"].as_i64().unwrap();
+        let build = imported["task_ids"]["build"].as_i64().unwrap();
+        let final_task = imported["task_ids"]["verify"].as_i64().unwrap();
+        db.objective_action(objective, "resume", None)?;
+        db.set_paused(false)?;
+        assert!(db.claim(build, "luna")?);
+        assert!(db.live_followup_context(build)?.is_some());
+        db.record_agent_notes(build, "builder", &["Check the edge case".into()])?;
+        db.record_agent_notes(build, "builder", &["Check the edge case".into()])?;
+        assert!(db
+            .agent_board_context(final_task)?
+            .unwrap()
+            .contains("Check the edge case"));
+        assert_eq!(
+            db.objectives()?["objectives"][0]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let proposal: Proposal = serde_json::from_value(json!({
+            "title":"Check edge case","reason":"Coverage gap","outcome":"Add regression coverage",
+            "acceptance":"Regression passes","role":"qa","dependencies":[build],
+            "evidence":[format!("task:{build}")]
+        }))?;
+        let mut invalid = proposal.clone();
+        invalid.dependencies.push(final_task);
+        assert!(db.record_live_followups(build, &[invalid]).is_err());
+        assert_eq!(db.list()?.len(), 2);
+        db.record_live_followups(build, &[proposal])?;
+        let child = db
+            .list()?
+            .into_iter()
+            .find(|t| t.title == "Check edge case")
+            .unwrap();
+        assert_eq!(child.dependencies, vec![build]);
+        assert!(db.get(final_task)?.dependencies.contains(&child.id));
+        db.finish_live_objective_task(build, "completed", "Reviewed", false)?;
+        assert!(db.live_followup_context(child.id)?.is_none());
+        assert!(!db.claim(final_task, "luna")?);
+        assert!(db.claim(child.id, "luna")?);
+        db.finish_live_objective_task(child.id, "completed", "Reviewed", false)?;
+        assert!(db.claim(final_task, "luna")?);
+        Ok(())
     }
     fn fixture(scenario: Scenario) -> (Db, i64, i64) {
         let db = Db::open(Path::new(":memory:")).unwrap();

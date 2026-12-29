@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Excude factory</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body class="factory-page">
+<header class="topbar">
+  <a class="brand" href="/factory"><img class="brand-logo" src="/assets/excude-mark.svg" alt=""><span>Excude<span class="brand-sub">Software factory</span></span></a>
+  <div class="header-status"><span class="mode" id="factory-mode">Connecting</span><button id="pause" class="secondary">Pause factory</button></div>
+</header>
+<main class="shell factory-shell">
+  <section class="heading factory-heading">
+    <div><div class="eyebrow">Global operations</div><h1>Factory overview</h1><p>Projects and shared dispatch capacity</p></div>
+  </section>
+  <p id="summary" class="factory-summary"></p>
+  <p id="error" class="factory-error" role="alert"></p>
+  <div class="factory-layout">
+    <div class="factory-main-column">
+      <section id="projects" class="factory-project-list" aria-label="Registered projects"></section>
+      <section class="panel factory-panel">
+        <div class="factory-panel-heading"><h2>Factory activity</h2><span>Recent events</span></div>
+        <div id="activity" class="factory-activity"></div>
+      </section>
+    </div>
+    <section class="panel factory-registration">
+      <div class="factory-panel-heading"><h2>Add project</h2><span>Config is detected automatically</span></div>
+      <form id="register">
+        <label>Project root path
+          <input name="root" required placeholder="/path/to/project" autocomplete="off">
+        </label>
+        <label>Display name <span class="factory-optional">Optional</span>
+          <input name="name" maxlength="100" placeholder="Defaults to the project name">
+        </label>
+        <button class="primary">Add project paused</button>
+        <p class="factory-form-help">Excude checks for <code>.excude/factory.toml</code> and <code>config/factory.toml</code>. If neither exists, it starts from the factory defaults. Projects must use this factory’s provider mode (<span id="provider-mode-help">loading</span>). Stop any other Excude process using this project first so this factory can attach to its existing state. Live projects need an initialized Git repository with an initial commit.</p>
+      </form>
+    </section>
+  </div>
+</main>
+<script>
+const projects=document.getElementById("projects"), error=document.getElementById("error");
+let paused=false;
+function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;}
+async function api(path,body){const r=await fetch("/api/factory"+path,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(d.error||"Request failed");return d;}
+async function action(path,body){try{await api(path,body);error.textContent="";await refresh();}catch(e){error.textContent=e.message;}}
+async function refresh(){try{
+ const data=await api("");paused=data.paused;
+ document.getElementById("summary").textContent=`${data.projects.length} projects · ${data.running_workers}/${data.worker_limit} workers`;
+ document.getElementById("pause").textContent=paused?"Resume factory":"Pause factory";
+ document.getElementById("factory-mode").textContent=paused?`${data.provider_mode} · Factory paused`:`${data.provider_mode} · Factory running`;
+ document.getElementById("provider-mode-help").textContent=data.provider_mode==="codex"?"live Codex":"mock";
+ const activity=document.getElementById("activity");activity.replaceChildren();
+ for(const e of data.activity||[]){const p=add(activity,"p","");const link=add(p,"a",e.project_name||`Project ${e.project_id}`);link.href="/?project="+e.project_id;p.append(document.createTextNode(` · ${e.stage} · ${e.outcome} · ${new Date(e.at).toLocaleString()}`));}
+ projects.replaceChildren();
+ for(const p of data.projects){
+  const card=add(projects,"article","");card.className="panel factory-project-card";
+  add(card,"h2",p.name+(p.archived?" · archived":""));
+  if(!p.archived&&p.available!==false){
+   add(card,"p",`${p.paused?"Paused":"Dispatch enabled"} · ${p.running} running · ${p.pending} queued · ${p.decisions} decisions · ${p.blocked} blocked · ${p.active_objectives} active objectives`);
+   add(card,"p",`${p.repository||""} · ${p.profile||""} · Worker ceiling ${p.worker_limit}`);
+   if(p.quota)add(card,"p",`Provider quota: ${p.quota.dispatch_blocked?`Dispatch blocked · ${p.quota.reason}`:p.quota.blocked||p.quota.error?"Unavailable":"Available"}`);
+   const actions=add(card,"div","");actions.className="factory-project-actions";
+   const limit=add(actions,"label","Worker ceiling ");const number=document.createElement("input");
+   number.type="number";number.min=1;number.max=16;number.value=p.worker_limit;limit.append(number);
+   number.onchange=()=>{if(number.checkValidity())action("/projects/"+p.id,{worker_limit:Number(number.value)});};
+   const link=add(actions,"a","Open project");link.href="/?project="+p.id;link.className="factory-open-project";
+   const toggle=add(actions,"button",p.paused?"Resume project":"Pause project");toggle.className="secondary";toggle.onclick=()=>action("/projects/"+p.id,{paused:!p.paused});
+  }else if(!p.archived){
+   add(card,"p",`Project state unavailable: ${p.error||"another Excude process may be using this project"}`);
+  }
+  let actions=card.querySelector(".factory-project-actions");
+  if(!actions){actions=add(card,"div","");actions.className="factory-project-actions";}
+  if(p.id!==data.default_project_id){const archive=add(actions,"button",p.archived?"Restore":"Archive");archive.className="secondary";archive.onclick=()=>action("/projects/"+p.id,{archived:!p.archived});}
+  const rename=add(actions,"button","Rename");rename.className="secondary";rename.onclick=()=>{const name=prompt("Project display name",p.name);if(name)action("/projects/"+p.id,{name});};
+  const label=add(actions,"label","Priority ");const select=document.createElement("select");
+  for(let i=1;i<=4;i++)select.add(new Option(i,i));select.value=p.priority;label.append(select);
+  select.onchange=()=>action("/projects/"+p.id,{priority:Number(select.value)});
+  if(p.activity?.length){const detail=add(card,"details","");add(detail,"summary","Recent activity");for(const e of p.activity)add(detail,"p",`${e.stage} · ${e.outcome} · ${e.at}`+(e.task_id?" · Task #"+e.task_id:""));}
+ }
+}catch(e){error.textContent=e.message;}}
+document.getElementById("pause").onclick=()=>action("/pause",{paused:!paused});
+document.getElementById("register").onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);await action("/projects",{root:f.get("root"),name:f.get("name")||null});};
+refresh();setInterval(()=>{if(!document.activeElement?.matches("input,select"))refresh();},5000);
+</script></body></html>

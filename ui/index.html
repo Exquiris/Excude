@@ -8,14 +8,16 @@
   <script src="vendor/marked.umd.js" defer></script>
   <script src="vendor/purify.min.js" defer></script>
   <script src="render.js" defer></script>
+  <script src="project-scope.js" defer></script>
   <script src="app.js" defer></script>
   <script src="workflow.js" defer></script>
   <script src="autonomy.js" defer></script>
+  <script src="feature-progress.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="./"><img class="brand-logo" src="../assets/excude-mark.svg" alt=""><span>Excude<span class="brand-sub">Software factory</span></span></a>
-    <div class="header-status"><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-workflow" aria-pressed="false">Workflow</button><button class="secondary" id="open-lessons">Lessons</button><button class="secondary" id="open-objectives" hidden>Objectives</button><button id="new-task" class="primary">+ New task</button></div>
+    <div class="header-status"><a class="factory-overview-link" href="/factory">Factory overview</a><span class="mode" id="mode">Connecting</span><span class="refresh-label" id="refresh"></span><button class="secondary" id="pause">Pause dispatch</button><button class="secondary" id="open-workflow" aria-pressed="false">Workflow</button><button class="secondary" id="open-lessons">Lessons</button><button id="new-task" class="primary">+ New task</button></div>
   </header>
   <main class="shell">
     <div id="dashboard-view">
@@ -227,16 +229,28 @@
       <fieldset id="task-kind" aria-describedby="objective-unavailable">
         <legend>Work type</legend>
         <label><input type="radio" name="kind" value="task" checked> Task</label>
-        <label><input type="radio" name="kind" value="objective" id="objective-kind"> Objective</label>
-        <p id="objective-unavailable" hidden>Objectives require a live project profile with an eligible build role.</p>
+        <label><input type="radio" name="kind" value="objective" id="objective-kind"> Feature objective</label>
+        <label><input type="radio" name="kind" value="multi-objective" id="multi-objective-kind"> Multi-task objective</label>
+        <p id="objective-unavailable" hidden>Feature objectives require a live project profile with an eligible build role.</p>
       </fieldset>
-      <label for="title">Title</label><input id="title" name="title" maxlength="200" required placeholder="Implement commodity pricing">
-      <div class="form-grid"><div><label for="role">Agent role</label><select id="role" name="role"></select></div><div><label for="priority">Priority</label><select id="priority" name="priority"><option value="0">Low</option><option value="1" selected>Normal</option><option value="2">High</option><option value="3">Critical</option></select></div></div>
-      <label id="objective-label" for="objective">Task instructions</label><textarea id="objective" name="objective" rows="4" maxlength="32000" required placeholder="Describe the change and relevant constraints."></textarea>
-      <label id="acceptance-label" for="acceptance">Acceptance criteria</label><textarea id="acceptance" name="acceptance" rows="3" maxlength="16000" required placeholder="Expected behavior, tests and evidence."></textarea>
-      <div id="task-dependencies"><label for="dependencies">Dependencies (task IDs, comma-separated)</label><input id="dependencies" name="dependencies" placeholder="1, 3"></div>
-      <div id="form-error" class="form-error" role="alert"></div><div class="dialog-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button type="submit" id="queue-task" class="primary">Queue task</button></div>
+      <div id="task-fields">
+        <label for="title">Title</label><input id="title" name="title" maxlength="200" required placeholder="Implement commodity pricing">
+        <div class="form-grid"><div><label for="role">Agent role</label><select id="role" name="role"></select></div><div><label for="priority">Priority</label><select id="priority" name="priority"><option value="0">Low</option><option value="1" selected>Normal</option><option value="2">High</option><option value="3">Critical</option></select></div></div>
+        <label id="objective-label" for="objective">Task instructions</label><textarea id="objective" name="objective" rows="4" maxlength="32000" required placeholder="Describe the change and relevant constraints."></textarea>
+        <label id="acceptance-label" for="acceptance">Acceptance criteria</label><textarea id="acceptance" name="acceptance" rows="3" maxlength="16000" required placeholder="Expected behavior, tests and evidence."></textarea>
+        <div id="task-dependencies"><label for="dependencies">Dependencies (task IDs, comma-separated)</label><input id="dependencies" name="dependencies" placeholder="1, 3"></div>
+        <div id="feature-objective-actions" hidden><button type="button" id="open-feature-progress" class="secondary">View feature objectives</button></div>
+        <div id="form-error" class="form-error" role="alert"></div><div class="dialog-actions"><button type="button" class="secondary" id="cancel-dialog">Cancel</button><button type="submit" id="queue-task" class="primary">Queue task</button></div>
+      </div>
+      <section id="multi-objective-actions" class="task-objective-entry" hidden>
+        <h3>Manage multi-task objectives</h3>
+        <p>Import an approved task graph, inspect objective activity, and make the final integration decision here.</p>
+        <button type="button" id="open-objectives" class="primary">Open objective workspace</button>
+        <button type="button" class="secondary" id="cancel-objectives">Back</button>
+      </section>
     </form>
+    <section id="objective-workspace" class="task-modal-workspace" hidden></section>
+    <section id="feature-progress-view" class="task-modal-workspace" hidden></section>
   </dialog>
 </body>
 </html>

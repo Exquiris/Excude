@@ -168,6 +168,8 @@ fn plan(title: &str, contract: &Contract) -> Plan {
         max_workers: contract.max_workers,
         max_attempts: contract.max_attempts,
         timeout_secs: contract.timeout_secs,
+        max_followups: 0,
+        max_depth: 0,
         write_paths: Default::default(),
         tasks: vec![
             PlanTask {

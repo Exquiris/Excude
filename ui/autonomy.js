@@ -2,15 +2,30 @@
 (() => {
   if (location.protocol === "file:" || new URLSearchParams(location.search).has("preview")) return;
   const button = document.getElementById("open-objectives");
-  if (!button) return;
-  const dialog = document.createElement("dialog");
-  dialog.innerHTML = `<div class="dialog-heading"><div><h2>Objectives</h2><p>Mock execution only. Local operator identity is unverified.</p></div><button class="secondary" data-close>Close</button></div>
+  const dialog = document.getElementById("objective-workspace");
+  if (!button || !dialog) return;
+  dialog.innerHTML = `<div class="dialog-heading"><div><h2>Objectives</h2><p data-mode>Local objective controls. Operator identity is unverified.</p></div><button class="secondary" data-close>Close</button></div>
+    <details data-collaboration hidden><summary>Draft a collaborative objective</summary>
+    <p>Prepare an editable plan with an implementation task and a final integration task. Review the plan before importing it.</p>
+    <form data-draft-collaboration>
+    <label>Title<input name="title" required maxlength="160"></label>
+    <label>Objective<textarea name="objective" required maxlength="32000"></textarea></label>
+    <label>Acceptance criteria<textarea name="acceptance" required maxlength="16000"></textarea></label>
+    <label>Implementation role<select name="implementation_role"></select></label>
+    <label>Final verification role<select name="final_role"></select></label>
+    <label>Maximum follow-ups<input name="followups" type="number" min="0" max="32" value="8" required></label>
+    <label>Maximum depth<input name="depth" type="number" min="0" max="4" value="2" required></label>
+    <button class="secondary">Prepare editable plan</button></form></details>
+    <details data-live-plan hidden><summary>Import a fixed live objective plan</summary>
+    <p>Review the bounded task graph before import. Import leaves it paused; resume starts live Codex workers.</p>
+    <form data-import-plan><label>Objective plan JSON<textarea name="plan" rows="10" required placeholder='{"version":1,"title":"...","repository":"/absolute/repository/path","max_workers":2,"max_attempts":2,"timeout_secs":1800,"max_followups":8,"max_depth":2,"tasks":[]}'></textarea></label>
+    <button class="primary">Import paused plan</button></form></details>
     <details data-delivery hidden><summary>Submit a fixture objective</summary>
     <p>Exercises counter validation in a disposable Git repository using simulated workers.</p>
     <form data-submit-delivery><label>Title<input name="title" required maxlength="200" value="Count validation"></label>
     <label>Objective<textarea name="objective" required maxlength="2000">Reject negative counts, preserve zero and positive values, and cover the behavior with tests.</textarea></label>
     <button class="primary">Draft specification</button></form></details>
-    <div data-list></div><details><summary>Authorize a mock scenario</summary>
+    <div data-list></div><details data-mock><summary>Authorize a mock scenario</summary>
     <form data-start><label>Title<input name="title" required maxlength="200"></label>
     <label>Objective<textarea name="objective" required></textarea></label>
     <label>Acceptance criteria<textarea name="acceptance" required></textarea></label>
@@ -22,7 +37,6 @@
     <label>Maximum attempts<input name="attempts" type="number" min="1" max="5" value="2" required></label>
     <label>Time limit in seconds<input name="seconds" type="number" min="1" max="86400" value="600" required></label>
     <button class="primary">Authorize mock run</button></form></details><p data-error role="alert"></p>`;
-  document.body.append(dialog);
   const list = dialog.querySelector("[data-list]");
   const error = dialog.querySelector("[data-error]");
   const form = dialog.querySelector("[data-start]");
@@ -132,7 +146,17 @@
   async function refresh() {
     const data = await api("objectives");
     defaults = data.defaults;
+    const execution = defaults.execution || data.execution || "mock";
     dialog.querySelector("[data-delivery]").hidden = !defaults.delivery_fixture;
+    dialog.querySelector("[data-live-plan]").hidden = execution !== "codex";
+    dialog.querySelector("[data-collaboration]").hidden = execution !== "codex";
+    for (const select of dialog.querySelectorAll("[data-draft-collaboration] select")) {
+      if (!select.options.length) for (const role of defaults.roles) select.add(new Option(role,role));
+    }
+    dialog.querySelector("[data-mock]").hidden = execution !== "mock";
+    dialog.querySelector("[data-mode]").textContent = execution === "codex"
+      ? "Live Codex execution · local dashboard authority is unverified"
+      : "Mock execution only · local dashboard authority is unverified";
     const select = form.elements.role;
     if (!select.options.length) for (const role of defaults.roles) select.add(new Option(role,role));
     const snapshot = JSON.stringify(data.objectives);
@@ -145,6 +169,46 @@
       heading.textContent = `#${obj.id} ${obj.title} · ${obj.status}`;
       section.append(heading);
       if (obj.delivery) renderDelivery(section, obj);
+      const accepted = (obj.tasks || []).filter(task => task.status === "completed").length;
+      text(section, "p", `${accepted}/${(obj.tasks || []).length} accepted task outputs · ${obj.execution === "codex" ? "live Codex" : "mock"} execution`);
+      if (obj.agent_stats) {
+        const stats = obj.agent_stats;
+        text(section, "h4", "Agent activity");
+        text(section, "p", `${stats.calls} recorded calls · ${Math.round(stats.elapsed_seconds)}s combined agent time`);
+        const stages = document.createElement("ul");
+        for (const [stage, value] of Object.entries(stats.stages || {})) {
+          text(stages, "li", `${stage} · ${value.calls} calls · ${value.elapsed_seconds}s · ${value.active} active · ${value.failed} failed · ${value.incomplete} incomplete`);
+        }
+        section.append(stages);
+      }
+      if (obj.review_findings?.length) {
+        text(section, "h4", "Review findings");
+        const findings = document.createElement("ul");
+        for (const finding of obj.review_findings) {
+          text(findings, "li", `#${finding.id} · task #${finding.task_id} · ${finding.stage} · ${finding.status} · ${finding.finding}`);
+        }
+        section.append(findings);
+      }
+      const notes = (obj.messages || []).filter(message => message.author?.startsWith("agent:"));
+      if (notes.length) {
+        text(section, "h4", "Agent notes");
+        const board = document.createElement("ul");
+        for (const note of notes) text(board, "li", `${note.author} · task #${note.task_id} · ${note.body}`);
+        section.append(board);
+      }
+      if (obj.status === "ready") text(section, "p", "All planned tasks passed review. Objective integration decision required.");
+      const graph = document.createElement("ul");
+      for (const task of obj.tasks || []) {
+        const dependencies = task.dependencies.length ? ` · after ${task.dependencies.map(id => `#${id}`).join(", ")}` : "";
+        text(graph, "li", `#${task.id} ${task.title} · ${task.role} · ${task.current_stage || task.status} · ${task.model || "unassigned model"} · attempt ${task.attempts}${dependencies}`);
+      }
+      if (obj.tasks?.length) section.append(graph);
+      if (obj.events?.length) {
+        text(section, "h4", "Objective activity");
+        const timeline = document.createElement("ol");
+        for (const event of obj.events) text(timeline, "li", `${event.kind} · ${event.detail} · ${new Date(event.created * 1000).toLocaleString()}`);
+        section.append(timeline);
+      }
       const lifecycle = document.createElement("p");
       lifecycle.textContent = `${obj.running_workers || 0} running workers. ${obj.stop_pending ? "Stop pending. " : ""}${obj.stop_semantics || ""}`;
       if (!obj.delivery) section.append(lifecycle);
@@ -157,7 +221,7 @@
       details.append(summary,pre); section.append(details);
       list.append(section);
       if (obj.delivery) continue;
-      const actions = {active:["pause","cancel"],paused:["resume","cancel"],ready:["accept","reject","cancel"],escalated:["cancel"]}[obj.status] || [];
+      const actions = {active:["pause","cancel"],paused:["resume","cancel"],ready:["accept","reject","cancel"],escalated:defaults.execution === "codex" ? ["retry","cancel"] : ["cancel"]}[obj.status] || [];
       for (const action of actions) {
         const b = document.createElement("button"); b.className="secondary"; b.textContent=action;
         b.onclick = async () => {
@@ -167,7 +231,7 @@
         };
         section.append(b);
       }
-      if (["paused","escalated"].includes(obj.status) && !obj.running_workers) {
+      if (defaults.execution === "mock" && ["paused","escalated"].includes(obj.status) && !obj.running_workers) {
         const amend = document.createElement("button");
         amend.className="secondary"; amend.textContent="Amend mock contract";
         amend.onclick = async () => {
@@ -187,9 +251,60 @@
       }
     }
   }
-  button.hidden = false;
-  button.onclick = async () => { dialog.showModal(); try { await refresh(); } catch(e) { showError(e); } };
-  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  button.onclick = async () => {
+    document.getElementById("task-fields").hidden = true;
+    document.getElementById("multi-objective-actions").hidden = true;
+    document.getElementById("feature-progress-view").hidden = true;
+    document.getElementById("task-dialog").classList.add("workspace-open");
+    dialog.hidden = false;
+    try { await refresh(); } catch(e) { showError(e); }
+  };
+  const back = dialog.querySelector("[data-close]");
+  back.type = "button";
+  back.textContent = "Back";
+  back.onclick = () => {
+    dialog.hidden = true;
+    document.getElementById("task-dialog").classList.remove("workspace-open");
+    document.getElementById("multi-objective-actions").hidden = false;
+  };
+  dialog.querySelector("[data-import-plan]").onsubmit = async e => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const submit = e.submitter;
+    if (submit) submit.disabled = true;
+    try {
+      const plan = JSON.parse(form.elements.plan.value);
+      const imported = await api("objectives/import-plan", plan);
+      error.textContent = "";
+      form.reset();
+      await refresh();
+      text(error, "span", `Imported objective #${imported.id}; it remains paused until resumed.`);
+    } catch (e) { showError(e); }
+    finally { if (submit) submit.disabled = false; }
+  };
+  dialog.querySelector("[data-draft-collaboration]").onsubmit = e => {
+    e.preventDefault();
+    if (!defaults) return;
+    const fields = new FormData(e.currentTarget);
+    const followups = Number(fields.get("followups"));
+    const depth = followups ? Number(fields.get("depth")) : 0;
+    if (followups && !depth) { showError(Error("Choose a depth above zero for follow-ups.")); return; }
+    const title = String(fields.get("title")).trim();
+    const objective = String(fields.get("objective")).trim();
+    const acceptance = String(fields.get("acceptance")).trim();
+    const plan = {version:1,title,repository:defaults.repository,
+      max_workers:Math.min(4, defaults.max_workers || 1),max_attempts:3,timeout_secs:3600,
+      max_followups:followups,max_depth:depth,tasks:[
+        {key:"implement",title:"Implement objective",role:fields.get("implementation_role"),objective,acceptance,depends_on:[]},
+        {key:"integrate",title:"Verify integrated objective",role:fields.get("final_role"),
+          objective:`Inspect the combined changes for this objective and verify the acceptance criteria. Resolve integration issues within scope.\n${objective}`,
+          acceptance,depends_on:["implement"]}
+      ]};
+    const importer = dialog.querySelector("[data-live-plan]");
+    importer.open = true;
+    importer.querySelector("textarea").value = JSON.stringify(plan,null,2);
+    error.textContent = "Plan prepared for review. The final role needs an unconditional configured verification gate.";
+  };
   dialog.querySelector("[data-submit-delivery]").onsubmit = async e => {
     e.preventDefault();
     const fields = new FormData(e.currentTarget);
@@ -216,7 +331,7 @@
     } catch(e) { showError(e); }
   };
   setInterval(() => {
-    if (dialog.open && !list.querySelector("textarea:focus")) refresh().catch(showError);
+    if (!dialog.hidden && !list.querySelector("textarea:focus")) refresh().catch(showError);
   },5000);
   // Live mode rejects this endpoint and keeps the control hidden.
   api("objectives").catch(() => { button.hidden=true; });

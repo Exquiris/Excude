@@ -6,6 +6,83 @@ A local-first, Rust-based **starter scaffold** for budget-aware agentic software
 
 **Safe by default:** mock mode performs no inference, spends no credits, and does not touch a project repository. The static dashboard preview also needs no server. Live mode is explicitly opt-in and starts with dispatch paused.
 
+## Architecture and data flow
+
+The dashboard sends requests to the local Rust API. Each project has its own
+task state and worktrees. The scheduler checks dependencies, capacity, pause
+state and quota policy before dispatching a worker. SQLite records progress
+and evidence for the dashboard.
+
+```mermaid
+flowchart TD
+    U["Developer"] --> UI["Dashboard"]
+    UI --> API["Local Rust API"]
+    CONFIG["Profiles and budgets"] --> API
+    API --> OBJ["Objective and task validation"]
+    OBJ --> DB[("Project SQLite")]
+    DB --> S["Scheduler"]
+    QUOTA["Codex quota probe"] --> POLICY["Budget policy"]
+    POLICY --> S
+    API --> REG["Project registry"]
+    REG --> S
+    S -->|"Eligible task"| GIT["Git worktree"]
+    GIT --> BUILD["Codex builder"]
+    BUILD --> GATES["Configured host gates"]
+    GATES --> CODE["Correctness review"]
+    CODE --> SEC["Security review"]
+    SEC -->|"Pass"| SAVE["Preserve reviewed branch"]
+    SAVE --> DB
+    GATES -->|"Failure"| RETRY["Bounded retry or escalation"]
+    CODE -->|"Changes / blocked"| RETRY
+    SEC -->|"Changes / blocked"| RETRY
+    RETRY --> DB
+    DB -->|"Completed dependencies"| S
+    DB -->|"All objective tasks complete"| INTEGRATE["Staged integration checks"]
+    INTEGRATE --> HUMAN["Operator decision"]
+    HUMAN -->|"Accept"| MAIN["Project Git branch"]
+    BUILD -.->|"Events and notes"| DB
+    CODE -.->|"Findings and proposals"| DB
+    SEC -.->|"Findings"| DB
+    DB -->|"Progress and statistics"| API
+    API --> UI
+```
+
+### Collaborative objectives
+
+The correctness reviewer can propose child tasks within the approved role,
+depth and follow-up limits. Excude validates their dependencies and joins
+accepted children to the final integration task. The scheduler dispatches
+ready tasks, including independent tasks in parallel. Agents can share
+advisory notes through the objective board.
+
+```mermaid
+flowchart LR
+    A["Approved plan"] --> B["Ready tasks"]
+    B --> C["Build and verify"]
+    C --> D["Correctness review"]
+    D --> E["Security review"]
+    E --> F["Complete task"]
+    F --> B
+    D -.->|"Proposed children"| V["Validate limits and dependencies"]
+    V --> B
+    D -->|"Changes"| R["Correction attempt"]
+    E -->|"Changes"| R
+    R --> C
+    D -->|"Blocked or exhausted"| H["Escalate"]
+    E -->|"Blocked or exhausted"| H
+```
+
+The dashboard shows recorded CLI calls, elapsed agent time by stage, current
+stages, findings and notes. Combined agent time can exceed wall time when
+workers overlap. Security reviews are model-based and supplement configured
+host gates. Worktrees do not provide hostile-code containment.
+
+Open **Objectives → Draft a collaborative objective** to prepare an editable
+plan. Pause dispatch before importing it, then resume the objective and
+factory when ready. The final task needs an unconditional configured host
+gate. See [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md) for
+limits and recovery details.
+
 ## Try the UI right now (no setup)
 
 Open `ui/index.html` directly in a modern browser. The self-contained preview runs entirely in the tab, with fictional tasks, quota sliders and working task controls. Preview data is in memory and resets on reload. It is not connected to Codex or SQLite.
@@ -48,12 +125,24 @@ cd ../..
 ```
 
 2. Ensure your installed Codex CLI works and is signed in via its normal supported login flow. Check model availability in your account and the CLI's model picker, and check that usage is available. **No account or API secrets belong in this repo.** This scaffold uses normal Codex CLI authentication, not an API key or undocumented billing endpoint.
-3. Copy `config/factory.toml` to `config/local.toml`. Set `provider.mode = "codex"`, adjust `project.repo` and replace the sample Luna/Sol/Astra model identifiers with the exact IDs accessible to your account. Lower `budget.max_concurrent_agents` to 2 initially. Confirm purchased-credit and allowance behavior in account settings; the factory's readout is a conservative dispatch guard, not a hard payment cap.
+3. Copy `config/factory.toml` to `config/local.toml`. Set `provider.mode = "codex"` and replace the sample Luna/Sol/Astra model identifiers with the exact IDs accessible to your account. Lower `budget.max_concurrent_agents` to 2 initially. For the traditional single-project startup, set `project.repo` to an existing initialized Git repository. For an empty multi-project factory, the template repo path is ignored when starting with `--factory-only`; register each real project from the factory dashboard using its own config. Confirm purchased-credit and allowance behavior in account settings; the factory's readout is a conservative dispatch guard, not a hard payment cap.
 4. Start the separate live database in paused state:
 
 ```bash
 cargo run -p software-factory -- --config config/local.toml --live
 ```
+
+To start with no project registered, use:
+
+```bash
+cargo run -p software-factory -- --config config/local.toml --live --factory-only
+```
+
+Open `http://127.0.0.1:8787/` and enter each project root. Excude looks for
+`.excude/factory.toml`, then `config/factory.toml`; if neither exists, it
+materializes a config from the factory defaults under `.factory/`. Each live
+project root must be an initialized Git repository with an initial commit,
+and its profile must include the required verification gates.
 
 5. Inspect usage. If the app-server quota probe fails or provides no usable windows, the factory stops dispatching. Do not bypass that check. Check your Codex version/login, or use mock mode.
 6. Queue a small task (e.g. propose an architecture ADR) with explicit acceptance criteria. Resume dispatch. Review the result and actual local files before doing anything else.
@@ -201,12 +290,16 @@ In the dashboard, open **Objectives → Submit a fixture objective**. Review or 
 
 This is a fixed counter fixture for the default mock profile. It uses synthetic workers and Git content checks inside `.factory/mock/objective-fixtures/` or the equivalent directory for the configured namespace. Your configured project repository is outside the fixture. See [fixture operation and recovery](examples/trusted-objective/README.md).
 
-The [implementation plan and verification](docs/BOUNDED-AUTONOMY-PLAN.md) describe objective contracts, synthetic follow-ups and the dashboard. Run `cargo build` followed by `python3 scripts/evaluate_autonomy_mock.py` for an isolated comparison. Live autonomous execution is unavailable.
+The [implementation plan and verification](docs/BOUNDED-AUTONOMY-PLAN.md) describe objective contracts, synthetic follow-ups and the dashboard. Run `cargo build` followed by `python3 scripts/evaluate_autonomy_mock.py` for an isolated comparison. Synthetic fixture objectives and generated follow-up proposals remain mock-only.
 
-The live objective preflight captures the exact committed repository bytes.
-Its opt-in VM input check verifies those files inside a disposable guest.
-Live objective dispatch remains blocked pending a qualified worker and
-protected approval authority. [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md)
+Live fixed-plan objectives use the existing development-mode Codex worker.
+Import an operator-approved dependency graph from the Objectives view, resume
+dispatch, inspect real task verification and independent review, then make a
+separate final integration decision. This has the same trusted-project limits
+as existing live Codex tasks; the project registry and worktrees are not a
+worker security boundary. The separate [objective preflight](docs/LIVE-OBJECTIVE-EXECUTION.md)
+remains diagnostic and does not qualify a hardened execution backend. Arx is
+not required by this factory workflow.
 
 The [trusted worker boundary report](docs/TRUSTED-WORKER-BOUNDARY.md) records
 the implemented protocol checks, failed native probe and remaining live blockers.

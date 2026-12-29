@@ -540,13 +540,18 @@ async function refresh(){if(busy)return;busy=true;try{const results=await Promis
 async function mutate(path,body){try{const result=await api(path,body);await refresh();return result;}catch(e){notice(e.message,true);throw e;}}
 $("pause").onclick=()=>{if(data)mutate("/api/control",{paused:!data.paused}).catch(()=>{});};
 function updateTaskForm(){
-  const feature=$("objective-kind").checked;
+  const kind=$("task-form").elements.kind.value;
+  const feature=kind==="objective";
+  const multiObjective=kind==="multi-objective";
   const roles=feature?data.feature_roles:data.roles;
   const roleSelect=$("role"), previousRole=roleSelect.value;
   roleSelect.replaceChildren(...roles.map(role=>new Option(role,role)));
   if(roles.includes(previousRole))roleSelect.value=previousRole;
-  $("task-dialog-title").textContent=feature?"New objective":"New task";
-  $("task-dialog-description").textContent=feature?"Excude drafts a spec for your approval, then builds and reviews the change.":"Queue a bounded task with explicit completion criteria.";
+  $("task-dialog-title").textContent=multiObjective?"Objectives":feature?"Feature objective":"New task";
+  $("task-dialog-description").textContent=multiObjective?"Import a task graph or inspect objective execution.":feature?"Excude drafts a spec for your approval, then builds and reviews the change.":"Queue a bounded task with explicit completion criteria.";
+  $("task-fields").hidden=multiObjective;
+  $("multi-objective-actions").hidden=!multiObjective;
+  $("feature-objective-actions").hidden=!feature;
   $("objective-label").textContent=feature?"What should Excude build?":"Task instructions";
   $("task-dependencies").hidden=feature;
   $("dependencies").disabled=feature;
@@ -561,13 +566,21 @@ $("new-task").onclick=()=>{
   const unavailable=!data.feature_roles?.length;
   $("objective-kind").disabled=unavailable;
   $("objective-unavailable").hidden=!unavailable;
+  $("objective-workspace").hidden=true;
+  $("feature-progress-view").hidden=true;
+  $("task-dialog").classList.remove("workspace-open");
   updateTaskForm();
   $("task-dialog").showModal();
 };
 $("task-kind").onchange=updateTaskForm;
+$("cancel-objectives").onclick=()=>{
+  $("task-form").elements.kind.value="task";
+  updateTaskForm();
+};
 $("close-dialog").onclick=$("cancel-dialog").onclick=()=>$("task-dialog").close();
 $("task-form").onsubmit=async e=>{
   e.preventDefault();const f=new FormData(e.target),feature=f.get("kind")==="objective";
+  if(f.get("kind")==="multi-objective")return;
   const raw=String(f.get("dependencies")??"").trim();
   const dependencies=raw?raw.split(",").map(s=>Number(s.trim())):[];
   if(dependencies.some(n=>!Number.isSafeInteger(n)||n<=0)){$("form-error").textContent="Dependencies must be positive task IDs.";return;}

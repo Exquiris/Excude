@@ -65,7 +65,47 @@ pub struct Event {
     pub detail: Option<String>,
 }
 
+/// A process invocation is recorded separately from free-form agent output.
+/// Dropping the future (for example on timeout) records an interruption.
+pub struct AgentRun {
+    db: Db,
+    id: i64,
+    finished: bool,
+}
+impl AgentRun {
+    pub fn finish(mut self, success: bool) -> Result<()> {
+        self.db.0.lock().unwrap().execute(
+            "UPDATE agent_runs SET status=?2,finished=unixepoch() WHERE id=?1",
+            params![self.id, if success { "completed" } else { "failed" }],
+        )?;
+        self.finished = true;
+        Ok(())
+    }
+}
+impl Drop for AgentRun {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.db.0.lock().unwrap().execute(
+                "UPDATE agent_runs SET status='interrupted',finished=unixepoch() WHERE id=?1 AND status='running'",
+                [self.id],
+            );
+        }
+    }
+}
+
 impl Db {
+    pub fn start_agent_run(&self, task: i64, stage: &str) -> Result<AgentRun> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs(task_id,stage) VALUES (?1,?2)",
+            params![task, stage],
+        )?;
+        Ok(AgentRun {
+            db: self.clone(),
+            id: conn.last_insert_rowid(),
+            finished: false,
+        })
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
@@ -79,6 +119,13 @@ impl Db {
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             fingerprint TEXT NOT NULL, status TEXT NOT NULL, report TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS event_details (event_id INTEGER PRIMARY KEY REFERENCES events(id), detail TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS agent_runs (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            stage TEXT NOT NULL, started INTEGER NOT NULL DEFAULT (unixepoch()), finished INTEGER,
+            status TEXT NOT NULL DEFAULT 'running');
+          CREATE INDEX IF NOT EXISTS agent_runs_task ON agent_runs(task_id,id);
+          CREATE TABLE IF NOT EXISTS review_findings (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            stage TEXT NOT NULL, finding TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', UNIQUE(task_id,stage,fingerprint));
           CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             author TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
@@ -114,6 +161,10 @@ impl Db {
           CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           INSERT OR IGNORE INTO settings VALUES ('paused','false');")?;
         let db = Self(Arc::new(Mutex::new(conn)));
+        db.0.lock().unwrap().execute(
+            "UPDATE agent_runs SET status='interrupted' WHERE status='running'",
+            [],
+        )?;
         db.init_autonomy()?;
         crate::feature::init(&db.0.lock().unwrap())?;
         {
@@ -505,7 +556,10 @@ impl Db {
     }
     fn claim_with_mode(&self, id: i64, model: &str, manual: bool) -> Result<bool> {
         let n = self.0.lock().unwrap().execute(
-            "UPDATE tasks SET status='running', attempts=attempts+1, model=?2 WHERE id=?1 AND status='queued' AND (?3 OR (SELECT value FROM settings WHERE key='paused')='false')",
+            "UPDATE tasks SET status='running', attempts=attempts+1, model=?2 WHERE id=?1 AND status='queued'
+             AND (?3 OR (SELECT value FROM settings WHERE key='paused')='false')
+             AND NOT EXISTS (SELECT 1 FROM json_each(tasks.dependencies) d LEFT JOIN tasks parent ON parent.id=d.value
+                             WHERE parent.id IS NULL OR parent.status!='completed')",
             params![id, model, manual],
         )?;
         if n == 1 {
@@ -671,18 +725,33 @@ impl Db {
         Ok(())
     }
     pub fn set_paused(&self, paused: bool) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "UPDATE settings SET value=?1 WHERE key='paused'",
-            [paused.to_string()],
-        )?;
-        self.event(
-            None,
-            if paused {
-                "Operator paused dispatch"
+        let changed = {
+            let conn = self.0.lock().unwrap();
+            let current: String =
+                conn.query_row("SELECT value FROM settings WHERE key='paused'", [], |row| {
+                    row.get(0)
+                })?;
+            if (current == "true") == paused {
+                false
             } else {
-                "Operator resumed dispatch"
-            },
-        )
+                conn.execute(
+                    "UPDATE settings SET value=?1 WHERE key='paused'",
+                    [paused.to_string()],
+                )?;
+                true
+            }
+        };
+        if changed {
+            self.event(
+                None,
+                if paused {
+                    "Operator paused dispatch"
+                } else {
+                    "Operator resumed dispatch"
+                },
+            )?;
+        }
+        Ok(())
     }
     pub fn event(&self, task: Option<i64>, message: &str) -> Result<()> {
         let safe = crate::manifest::redact(message);
@@ -721,6 +790,40 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(entries)
+    }
+
+    /// Lifecycle records only. Tool output must not displace stage transitions
+    /// from the objective timeline.
+    pub fn lifecycle_events(&self, task: i64) -> Result<Vec<Event>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,task_id,created_at,message FROM events WHERE task_id=?1 AND (
+             message LIKE 'Task queued%' OR message LIKE 'Specification %' OR
+             message LIKE 'Workflow attempt %' OR message LIKE 'Workflow stage %' OR
+             message LIKE 'Worker dispatched%' OR
+             message LIKE 'Running gate %' OR message LIKE 'Passed gate %' OR
+             message LIKE 'Gate %' OR message LIKE 'Starting independent review%' OR
+             message LIKE 'Starting independent security review%' OR message LIKE 'Independent security review outcome:%' OR
+             message LIKE 'Independent reviewer %' OR message LIKE 'Independent review outcome:%' OR message LIKE 'Lesson #%'
+             OR message LIKE 'Reviewer returned no lesson%' OR
+             message LIKE 'Operator started host verification%' OR message LIKE 'Host verification %'
+             OR message LIKE 'Staged verification requested%' OR message LIKE 'Workflow approval recorded%'
+             OR message LIKE 'Integration requested%' OR message LIKE 'Review continuation queued%'
+             OR message LIKE 'Operator changed state to%' OR message LIKE 'queued:%'
+             OR message LIKE 'review:%' OR message LIKE 'failed:%' OR message LIKE 'blocked:%'
+             OR message LIKE 'interrupted:%')
+             ORDER BY id DESC LIMIT 500"
+        )?;
+        let rows = stmt.query_map([task], |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                created_at: r.get(2)?,
+                message: r.get(3)?,
+                detail: None,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn workflow_events(&self, task: i64) -> Result<Vec<Event>> {

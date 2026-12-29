@@ -268,3 +268,72 @@
 #task-kind label { display:flex; align-items:center; gap:6px; margin:0; color:var(--text); }
 #task-kind input { width:auto; margin:0; accent-color:var(--green); }
 #objective-unavailable { flex-basis:100%; font-size:12px; }
+
+.factory-shell { max-width: 1320px; padding-bottom: 40px; }
+.factory-heading { align-items: center; margin-bottom: 18px; }
+.factory-heading h1 { margin: 0 0 6px; }
+.factory-summary { display: inline-flex; align-items: center; min-height: 38px; padding: 8px 12px; margin-bottom: 18px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-2); color: var(--sub); font-size: 12px; font-variant-numeric: tabular-nums; }
+.factory-error:empty { display: none; }
+.factory-error:not(:empty) { margin: 0 0 16px; padding: 10px 12px; border: 1px solid #68414e; border-radius: 7px; background: #3c2630; color: #ffd4d4; overflow-wrap: anywhere; }
+.factory-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, .85fr); gap: 18px; align-items: start; }
+.factory-main-column, .factory-project-list { display: grid; gap: 14px; min-width: 0; }
+.factory-project-card { display: grid; gap: 9px; min-width: 0; padding: 18px 20px; }
+.factory-project-card h2 { overflow-wrap: anywhere; }
+.factory-project-card > p { font-size: 12px; overflow-wrap: anywhere; }
+.factory-project-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 5px; padding-top: 13px; border-top: 1px solid var(--line); }
+.factory-project-actions label { display: flex; align-items: center; gap: 7px; margin: 0 auto 0 0; color: var(--sub); font-size: 12px; }
+.factory-project-actions input, .factory-project-actions select { width: 68px; padding: 7px 8px; }
+.factory-project-actions .factory-open-project { display: inline-flex; align-items: center; justify-content: center; min-height: 37px; padding: 8px 12px; border: 1px solid transparent; border-radius: 7px; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 650; text-decoration: none; }
+.factory-project-actions .factory-open-project:hover { background: #e3fff4; }
+.factory-panel, .factory-registration { min-width: 0; padding: 20px; }
+.factory-panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.factory-panel-heading span { color: var(--muted); font-size: 11px; text-align: right; }
+.factory-activity { display: grid; min-height: 180px; max-height: 360px; overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; }
+.factory-activity:empty::after { content: "No project activity yet"; padding: 12px 0 2px; color: var(--muted); font-size: 12px; }
+.factory-activity p { padding: 9px 0; border-top: 1px solid var(--line); color: var(--sub); font-size: 12px; overflow-wrap: anywhere; }
+.factory-activity a { color: var(--green); font-weight: 600; text-underline-offset: 3px; }
+.factory-registration form { display: grid; gap: 14px; margin-top: 16px; }
+.factory-registration form label { display: grid; gap: 6px; margin: 0; color: var(--text); }
+.factory-registration form input { min-width: 0; }
+.factory-registration form button { justify-self: start; margin-top: 2px; }
+.factory-optional { color: var(--muted); font-weight: 400; }
+.factory-form-help { color: var(--muted); font-size: 11px; line-height: 1.55; }
+.factory-overview-link { display: inline-flex; align-items: center; min-height: 34px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: #17232e; color: var(--sub); font-size: 12px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.factory-overview-link:hover { background: #243543; color: var(--text); }
+#task-dialog.workspace-open { width: min(760px, calc(100vw - 28px)); }
+.task-objective-entry { display: grid; gap: 12px; padding: 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.task-objective-entry p { max-width: 60ch; font-size: 13px; }
+.task-objective-entry button:last-child { justify-self: start; }
+.task-modal-workspace { max-height: min(72vh, 760px); overflow: auto; }
+.task-modal-workspace > .dialog-heading { position: sticky; top: -23px; z-index: 1; padding: 16px 0 12px; margin: -8px 0 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.task-modal-workspace > section { display: grid; gap: 8px; padding: 16px 0; border-top: 1px solid var(--line); }
+.task-modal-workspace h3 { margin: 4px 0; }
+.task-modal-workspace h4 { margin-top: 8px; }
+.task-modal-workspace p, .task-modal-workspace li { color: var(--sub); font-size: 12px; overflow-wrap: anywhere; }
+.task-modal-workspace ul, .task-modal-workspace ol { padding-left: 20px; }
+.task-modal-workspace pre, .task-modal-workspace code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-modal-workspace [data-error]:not(:empty) { margin-top: 10px; color: var(--red); }
+.task-modal-workspace [data-list] > section { display: grid; gap: 8px; padding: 16px 0; border-top: 1px solid var(--line); }
+.task-modal-workspace [data-list] button { justify-self: start; }
+.task-modal-workspace form { display: grid; gap: 10px; }
+.task-modal-workspace form label { display: grid; gap: 6px; margin: 0; }
+.task-modal-workspace details { padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; }
+.task-modal-workspace details summary { cursor: pointer; font-weight: 600; }
+
+@media (max-width: 900px) {
+  .factory-layout { grid-template-columns: minmax(0, 1fr); }
+  .factory-registration { grid-row: 1; }
+}
+@media (max-width: 620px) {
+  .factory-heading { align-items: flex-start; }
+  .factory-heading h1 { font-size: 30px; }
+  .factory-panel, .factory-registration, .factory-project-card { padding: 16px; }
+  .factory-panel-heading { display: grid; gap: 2px; }
+  .factory-panel-heading span { text-align: left; }
+  .factory-project-actions { align-items: stretch; }
+  .factory-project-actions label { flex-basis: 100%; justify-content: space-between; margin-bottom: 2px; }
+  .factory-project-actions button, .factory-project-actions .factory-open-project { flex: 1 1 auto; }
+  .factory-registration form button { width: 100%; }
+  .factory-overview-link { min-height: 32px; }
+  .task-objective-entry { padding: 14px; }
+}
