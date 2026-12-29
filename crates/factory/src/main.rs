@@ -3833,22 +3833,28 @@ mod objective_cli_tests {
             .join("../..")
             .canonicalize()
             .unwrap();
+        // config/local.toml is gitignored, so a clean checkout does not have it.
+        let expected = if repository_root.join("config/local.toml").is_file() {
+            PathBuf::from("config/local.toml")
+        } else {
+            PathBuf::from("config/factory.toml")
+        };
         let temp_root = temporary_registry_root();
         std::fs::create_dir_all(&temp_root).unwrap();
         let global_path = temp_root.join(".excude/config.yaml");
         let global = initialize_global_config(&global_path, &repository_root, None, false).unwrap();
 
         assert_eq!(global.factory_root, repository_root);
-        assert_eq!(global.factory_config, PathBuf::from("config/local.toml"));
+        assert_eq!(global.factory_config, expected);
         let stored = read_global_config(&global_path).unwrap();
-        assert_eq!(stored.factory_config, PathBuf::from("config/local.toml"));
+        assert_eq!(stored.factory_config, expected);
 
         let caller = temp_root.join("another-directory");
         std::fs::create_dir_all(&caller).unwrap();
         let (root, selected_config) =
             resolve_factory_config_from(&caller, &global_path, None).unwrap();
         assert_eq!(root, repository_root);
-        assert_eq!(selected_config, PathBuf::from("config/local.toml"));
+        assert_eq!(selected_config, expected);
 
         let explicit = Path::new("config/factory.toml");
         let (root, selected_config) =

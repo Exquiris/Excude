@@ -17,6 +17,10 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: ui/package-lock.json
+      - name: Set Git identity for tests
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
       - name: Rust formatting and checks
         run: |
           rustup component add rustfmt clippy
