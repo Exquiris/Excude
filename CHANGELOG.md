@@ -2,6 +2,8 @@
 
 ### Factory visibility
 - Show active objectives, recorded task stages and pending decisions in the factory overview.
+- Keep project registration and recent factory activity beside the project list, with a quick link to add a project.
+- Show failed and interrupted work items in project cards and omit stage progress when no stage is recorded.
 - Add an optional cross-project floor and a lifecycle timeline in the existing task inspector.
 - Retain existing project controls, activity logs, evidence, quota and review views.
 
