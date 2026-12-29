@@ -86,3 +86,26 @@ test("factory overview makes each available project's dispatch state and workloa
   assert.match(card.querySelector(".factory-current-work").textContent,/#14 · native/);
   dom.window.close();
 });
+
+test("overview links decisions and shows recorded objective activity without interpreting text as HTML", async () => {
+  const html=fs.readFileSync(path.join(__dirname,"../factory.html"),"utf8");
+  const dom=new JSDOM(html,{url:"http://localhost/",runScripts:"dangerously",beforeParse(w){
+    w.setInterval=()=>0;
+    w.fetch=async()=>({ok:true,json:async()=>({paused:false,provider_mode:"mock",worker_limit:4,running_workers:1,
+      projects:[{id:2,name:"Arx",available:true,priority:1,worker_limit:2,work_items:[
+        {id:9,title:"<script>bad</script>",status:"review",decision_required:true,objective:{title:"Policy validation"}},
+        {id:10,title:"Build policy",status:"running",current_stage:"builder",attempts:2}
+      ]}],activity:[]})});
+  }});
+  await tick();
+  const d=dom.window.document;
+  assert.equal(d.querySelector("#needs-you a").getAttribute("href"),"/?project=2&task=9");
+  assert.match(d.querySelector(".factory-project-card").textContent,/Policy validation/);
+  assert.equal(d.querySelector(".factory-project-card script"),null);
+  d.querySelector("#view-floor").click();
+  assert.equal(d.querySelector("#floor").hidden,false);
+  assert.equal(d.querySelector("#projects").hidden,true);
+  d.querySelector("#view-overview").click();
+  assert.equal(d.querySelector("#projects").hidden,false);
+  dom.window.close();
+});

@@ -2022,6 +2022,7 @@ fn project_routes(app: App) -> Router {
         .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
         .route("/api/lessons/{id}/feedback", post(lesson_feedback))
         .route("/api/tasks/{id}/events", get(task_events))
+        .route("/api/tasks/{id}/timeline", get(task_timeline))
         .route("/api/tasks/{id}/workflow", get(task_workflow))
         .route(
             "/api/tasks/{id}/verifications",
@@ -2491,6 +2492,16 @@ async fn post_message(
     app.db
         .event(Some(id), "Unverified local API posted a task message")?;
     Ok(Json(json!({"ok": true})))
+}
+
+async fn task_timeline(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    app.db.get(id)?;
+    Ok(Json(json!(observability::task_timeline(&app.db, id)?)))
 }
 
 async fn task_events(

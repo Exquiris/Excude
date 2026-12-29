@@ -1,5 +1,11 @@
 # Changelog
 
+### Factory visibility
+- Show active objectives, recorded task stages and pending decisions in the factory overview.
+- Add an optional cross-project floor and a lifecycle timeline in the existing task inspector.
+- Retain existing project controls, activity logs, evidence, quota and review views.
+
+
 Notable changes to Excude are recorded here.
 
 ## 0.0.2 — 2026-12-29

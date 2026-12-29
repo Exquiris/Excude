@@ -16,7 +16,12 @@
   <section class="heading factory-heading">
     <div><div class="eyebrow">Global operations</div><h1>Factory overview</h1><p>Projects and shared dispatch capacity</p></div>
   </section>
-  <p id="summary" class="factory-summary"></p>
+  <div class="factory-view-controls"><p id="summary" class="factory-summary"></p>
+    <button class="secondary" id="view-overview" aria-pressed="true">Overview</button>
+    <button class="secondary" id="view-floor" aria-pressed="false">Factory floor</button></div>
+  <p id="capacity-detail" class="capacity-detail"></p>
+  <section id="needs-you" class="panel needs-you" hidden aria-label="Decisions needing attention"></section>
+  <section id="floor" class="panel factory-floor" hidden aria-label="Factory floor"></section>
   <p id="error" class="factory-error" role="alert"></p>
   <div class="factory-layout">
     <div class="factory-main-column">
@@ -43,16 +48,59 @@
 </main>
 <script>
 const projects=document.getElementById("projects"), error=document.getElementById("error");
-let paused=false;
+let paused=false, floorView=false, latest=null;
+const stageNames=["Plan","Build","Review","Accept"];
+function taskLink(project,task){return "/?project="+encodeURIComponent(project)+"&task="+encodeURIComponent(task);}
+function stageIndex(work){
+ if(work.status==="review")return 2;
+ if(work.status==="completed")return 3;
+ const stage=work.current_stage;
+ if(stage==="planning"||stage==="research"||stage==="planner"||stage==="researcher")return 0;
+ if(stage==="review"||stage==="security review"||stage==="reviewer"||stage==="security-reviewer")return 2;
+ if(work.status==="running" && stage)return 1;
+ return -1;
+}
+function renderFloor(data){
+ const floor=document.getElementById("floor");floor.replaceChildren();floor.hidden=!floorView;
+ if(!floorView)return;
+ add(floor,"h2","Factory floor");
+ add(floor,"p",`Shared capacity · ${data.running_workers}/${data.worker_limit} workers occupied`);
+ for(const p of data.projects){
+  if(p.archived)continue;
+  const row=add(floor,"section","");row.className="floor-row";
+  add(row,"strong",p.name);
+  for(const stage of [-1,0,1,2,3]){
+   const cell=add(row,"div","");add(cell,"small",stage===-1?"Queue":stageNames[stage]);
+   const items=(p.work_items||[]).filter(w=>stage===-1?w.status==="queued":stage===3?false:stageIndex(w)===stage);
+   if(!items.length)add(cell,"p","—");
+   for(const w of items){const a=add(cell,"a",`#${w.id} ${w.title}`);a.href=taskLink(p.id,w.id);}
+   if(stage===3 && p.completed)add(cell,"p",`${p.completed} accepted tasks`);
+  }
+ }
+ add(floor,"p","Recent transitions");
+ for(const e of data.activity||[])add(floor,"p",`${e.project_name} · ${e.stage} · ${e.outcome} · ${new Date(e.at).toLocaleString()}`);
+}
+function setView(floor){floorView=floor;document.getElementById("view-overview").setAttribute("aria-pressed",String(!floor));document.getElementById("view-floor").setAttribute("aria-pressed",String(floor));document.getElementById("projects").hidden=floor;if(latest)renderFloor(latest);}
+document.getElementById("view-overview").onclick=()=>setView(false);
+document.getElementById("view-floor").onclick=()=>setView(true);
 function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;}
 async function api(path,body){const r=await fetch("/api/factory"+path,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(d.error||"Request failed");return d;}
 async function action(path,body){try{await api(path,body);error.textContent="";await refresh();}catch(e){error.textContent=e.message;}}
 async function refresh(){try{
- const data=await api("");paused=data.paused;
+ const data=await api("");latest=data;paused=data.paused;
+ renderFloor(data);
+ const needs=document.getElementById("needs-you");needs.replaceChildren();
+ const decisions=data.projects.flatMap(p=>(p.work_items||[]).filter(w=>w.status==="review" || (w.status==="blocked" && w.decision_required)).map(w=>({p,w})));
+ needs.hidden=!decisions.length;
+ if(decisions.length){add(needs,"h2",`Needs you (${decisions.length})`);
+  for(const {p,w} of decisions){const a=add(needs,"a",`${p.name} · #${w.id} ${w.title}`);a.href=taskLink(p.id,w.id);}
+ }
  document.getElementById("summary").textContent=`${data.projects.length} projects · ${data.running_workers}/${data.worker_limit} workers`;
  document.getElementById("pause").textContent=paused?"Resume factory":"Pause factory";
  document.getElementById("factory-mode").textContent=paused?`${data.provider_mode} · Factory paused`:`${data.provider_mode} · Factory running`;
  document.getElementById("provider-mode-help").textContent=data.provider_mode==="codex"?"live Codex":"mock";
+ const capacity=document.getElementById("capacity-detail");
+ capacity.textContent=`Shared workers: ${data.running_workers}/${data.worker_limit} occupied`;
  const activity=document.getElementById("activity");activity.replaceChildren();
  for(const e of data.activity||[]){const p=add(activity,"p","");const link=add(p,"a",e.project_name||`Project ${e.project_id}`);link.href="/?project="+e.project_id;p.append(document.createTextNode(` · ${e.stage} · ${e.outcome} · ${new Date(e.at).toLocaleString()}`));}
  projects.replaceChildren();
@@ -67,12 +115,26 @@ async function refresh(){try{
    for(const [label,value] of [["Running",p.running],["Queued",p.pending],["Decisions",p.decisions],["Blocked",p.blocked],["Objectives",p.active_objectives]]){const item=add(metrics,"div","");add(item,"dt",label);add(item,"dd",String(value));}
    const work=add(card,"section","");work.className="factory-current-work";
    add(work,"h3","Current work");
+   const items=p.work_items||[];
+   const active=items.filter(w=>w.status==="running"||w.status==="review"||w.status==="blocked");
+   if(!active.length){const next=items.find(w=>w.status==="queued");if(next)active.push(next);}
+   for(const w of active){
+    const block=add(work,"div","");block.className="work-summary";
+    if(w.objective)add(block,"p",`Objective · ${w.objective.title}`);
+    const a=add(block,"a",`#${w.id} · ${w.title}`);a.href=taskLink(p.id,w.id);
+    add(block,"p",w.status==="running"?`Now · ${w.current_stage||"Stage unavailable"} · attempt ${w.attempts}`:`Status · ${w.status}`);
+    const stages=add(block,"div","");stages.className="stage-strip";
+    const current=stageIndex(w);
+    stageNames.forEach((name,i)=>{const step=add(stages,"span",name);step.className=i===current?"stage-current":"";});
+    if(w.last_event)add(block,"p",`Last recorded · ${w.last_event.stage} · ${w.last_event.outcome} · ${new Date(w.last_event.at).toLocaleString()}`);
+   }
    if(p.current_work?.length){
     const list=add(work,"ul","");
     for(const task of p.current_work){const item=add(list,"li","");add(item,"strong",task.title);add(item,"span",`#${task.id} · ${task.role}`);}
    }else{
     add(work,"p",p.pending?`No tasks running · ${p.pending} queued`:"No tasks running");
    }
+   if(p.quota?.windows?.length)add(card,"p",p.quota.windows.map(w=>`${w.label}: ${w.remaining}% remaining`).join(" · "));
    add(card,"p",`${p.repository||""} · ${p.profile||""} · Worker ceiling ${p.worker_limit}`);
    if(p.quota&&(p.quota.blocked||p.quota.error))add(card,"p",`Provider quota: Unavailable${p.quota.reason?` · ${p.quota.reason}`:""}`);
    const actions=add(card,"div","");actions.className="factory-project-actions";

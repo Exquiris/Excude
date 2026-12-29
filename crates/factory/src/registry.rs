@@ -375,7 +375,21 @@ impl Registry {
                 item["profile"] = json!(p.app.profile.name);
                 item["paused"] = json!(p.app.db.paused()?);
                 item["running"] = json!(count("running"));
+                item["completed"] = json!(count("completed"));
                 item["pending"] = json!(count("queued"));
+                let mut work_items = observability::project_work(&p.app.db, &tasks)?;
+                let specs = p.app.db.feature_specs()?;
+                for work in work_items.as_array_mut().unwrap() {
+                    let id = work["id"].as_i64().unwrap();
+                    work["decision_required"] = json!(
+                        work["status"] == "review"
+                            || (work["status"] == "blocked"
+                                && specs
+                                    .get(&id)
+                                    .is_some_and(|s| !s.approved && s.brief.is_some()))
+                    );
+                }
+                item["work_items"] = work_items;
                 item["current_work"] = json!(tasks
                     .iter()
                     .filter(|task| task.status == "running")

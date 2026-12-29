@@ -426,10 +426,96 @@ pub fn feature_progress(db: &Db, id: i64) -> Result<FeatureProgress> {
     })
 }
 
+/// Lifecycle transitions only, excluding arbitrary command output.
+pub fn task_timeline(db: &Db, id: i64) -> Result<Vec<Activity>> {
+    let mut events: Vec<_> = db
+        .lifecycle_events(id)?
+        .into_iter()
+        .filter_map(project)
+        .collect();
+    events.reverse();
+    Ok(events)
+}
+
+/// Read-only overview of unfinished work and recorded lifecycle activity.
+pub fn project_work(db: &Db, tasks: &[crate::db::Task]) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let conn = db.0.lock().unwrap();
+    let mut mapping = conn.prepare(
+        "SELECT x.task_id,o.id,o.title,o.status FROM objective_tasks x JOIN objectives o ON o.id=x.objective_id",
+    )?;
+    let mut by_task = BTreeMap::new();
+    for row in mapping.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (task, id, title, status) = row?;
+        by_task.insert(task, (id, title, status));
+    }
+    let mut recent = conn.prepare(
+        "SELECT id,created_at,message FROM events WHERE task_id=?1 ORDER BY id DESC LIMIT 500",
+    )?;
+    let mut rows = Vec::new();
+    for task in tasks {
+        if matches!(task.status.as_str(), "completed" | "cancelled") {
+            continue;
+        }
+        let objective = by_task
+            .get(&task.id)
+            .map(|(id, title, status)| json!({"id":id,"title":title,"status":status}));
+        let stage = current_task_stage(&conn, task.id)?;
+        let mut last = None;
+        for event in recent.query_map([task.id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, at, message) = event?;
+            if let Some((stage, outcome)) = classify(&message) {
+                last = Some(json!({"id":id,"at":at,"stage":stage,"outcome":outcome}));
+                break;
+            }
+        }
+        rows.push(json!({"id":task.id,"title":task.title,"role":task.role,
+            "status":task.status,"attempts":task.attempts,"model":task.model,
+            "objective":objective,"current_stage":stage,"last_event":last,
+            "dependencies":task.dependencies}));
+    }
+    Ok(json!(rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::NewTask;
+    #[test]
+    fn overview_projects_only_recorded_work_and_lifecycle() -> Result<()> {
+        let db = Db::open(std::path::Path::new(":memory:"))?;
+        let id = db.add_feature(NewTask {
+            title: "Example".into(),
+            role: "builder".into(),
+            objective: "Build".into(),
+            acceptance: "Test".into(),
+            priority: 1,
+            dependencies: vec![],
+        })?;
+        db.event(Some(id), "Task queued")?;
+        db.event(Some(id), "secret arbitrary output")?;
+        let view = project_work(&db, &db.list()?)?;
+        assert_eq!(view[0]["id"], id);
+        assert_eq!(view[0]["current_stage"], serde_json::Value::Null);
+        assert_eq!(view[0]["last_event"]["stage"], "queue");
+        let timeline = task_timeline(&db, id)?;
+        assert!(!serde_json::to_string(&timeline)?.contains("secret arbitrary"));
+        Ok(())
+    }
+
     #[test]
     fn counts_structured_agent_runs_and_interruptions() -> Result<()> {
         let db = Db::open(std::path::Path::new(":memory:"))?;

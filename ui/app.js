@@ -96,6 +96,17 @@ async function api(path,body,method){
   const res=await fetch(path,{method:method||(body===undefined?"GET":"POST"),headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
   const data=await res.json();if(!res.ok)throw Error(data.error||"Request failed");return data;
 }
+const requestedTask=Number(new URLSearchParams(location.search).get("task"))||null;
+let timelineKey="",timelineRequest=0;
+async function loadTimeline(id){
+  const token=++timelineRequest;const panel=$("task-story");if(!panel)return;panel.hidden=false;
+  try{const events=await api("/api/tasks/"+id+"/timeline");if(token!==timelineRequest)return;
+    $("task-timeline").replaceChildren(...events.map(e=>{const li=document.createElement("li");li.textContent=new Date(e.at).toLocaleString()+" · "+e.stage+" · "+e.outcome;return li;}));
+    $("timeline-status").textContent=events.length?"":"No recorded lifecycle transitions.";
+    const last=events.at(-1);
+    $("task-now").textContent=last?"Latest recorded transition · "+last.stage+" · "+last.outcome:"No current activity recorded.";
+  }catch(e){if(token===timelineRequest)$("timeline-status").textContent="Timeline unavailable: "+e.message;}
+}
 let data,selected=null,globalLog=true,filter="all",taskSort="id",taskSortDirection=1,busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null, integratingKind=null, stagedState={taskId:null,status:""};
 function notice(message,error=false){const t=$("toast");t.textContent=message;t.classList.toggle("error",error);t.hidden=false;clearTimeout(notificationTimer);notificationTimer=setTimeout(()=>t.hidden=true,5000);}
 function statusBadge(s,label){return '<span class="badge badge-'+esc(s.replaceAll(" ","-"))+'">'+esc(label||(s==="review"?"Needs review":s))+'</span>';}
@@ -175,6 +186,8 @@ function renderDetail(){
   $("review-evidence").hidden=!t.worktree;
   $("verification-panel").hidden=!t.worktree||!["blocked","review","failed","interrupted"].includes(t.status);
   $("rework-feedback").hidden=needsDecision||!["review","blocked","failed","interrupted"].includes(t.status);
+  const timelineState=t.id+":"+t.status+":"+t.attempts;
+  if(timelineKey!==timelineState || t.status==="running"){timelineKey=timelineState;void loadTimeline(t.id);}
   const stateKey=t.id+":"+t.status+":"+t.attempts+":"+(t.worktree||"");
   if(evidenceId!==t.id){
     evidenceId=t.id;$("feedback").value="";$("diff-status").textContent="";$("diff-patch").replaceChildren();
@@ -547,7 +560,7 @@ async function renderEvents(){
   visibleEvents=new Map(events.map(e=>[String(e.id),e]));
   $("events").innerHTML=events.map(e=>'<div class="event"><time datetime="'+esc(e.created_at)+'">'+esc(new Date(e.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))+'</time><div>'+(e.task_id?'<strong>Task #'+esc(e.task_id)+'</strong>':"<strong>Factory</strong>")+'<p>'+esc(e.message)+'</p>'+(e.detail?'<button type="button" class="secondary small" data-event-command="'+esc(e.id)+'">View command</button>':"")+'</div></div>').join("")||'<div class="empty">No events yet.</div>';
 }
-async function refresh(){if(busy)return;busy=true;try{const results=await Promise.all([api("/api/dashboard"),api("/api/lab/dashboard")]);data=results[0];renderLab(results[1]);if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
+async function refresh(){if(busy)return;busy=true;try{const results=await Promise.all([api("/api/dashboard"),api("/api/lab/dashboard")]);data=results[0];renderLab(results[1]);if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.id===requestedTask)?.id??data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
 async function mutate(path,body){try{const result=await api(path,body);await refresh();return result;}catch(e){notice(e.message,true);throw e;}}
 $("pause").onclick=()=>{if(data)mutate("/api/control",{paused:!data.paused}).catch(()=>{});};
 function updateTaskForm(){
