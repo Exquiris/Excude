@@ -173,6 +173,13 @@ pub async fn verify_integrated(repo: &Path, task: &Task) -> Result<()> {
     Ok(())
 }
 
+/// Compare a task against the current project base, including committed
+/// task changes and uncommitted work copied into the verification snapshot.
+pub async fn verification_base(repo: &Path, source: &Path) -> Result<String> {
+    let main = git(repo, &["rev-parse", "HEAD"]).await?;
+    git(source, &["merge-base", "HEAD", &main]).await
+}
+
 /// Fingerprint the task's tracked and untracked source files for verification evidence.
 /// Ignored build output is excluded, as in the review checkout.
 pub async fn source_fingerprint(source: &Path, base: &str) -> Result<String> {
@@ -295,6 +302,14 @@ impl ReviewSandbox {
         })
         .await??;
         Ok(sandbox)
+    }
+    /// Populate only the disposable clone's index for gates that inspect
+    /// staged changes. Its HEAD is the comparison base supplied to create().
+    pub async fn stage_for_gates(&self) -> Result<()> {
+        git(&self.path(), &["add", "-A", "--", "."])
+            .await
+            .context("staging disposable verification snapshot")?;
+        Ok(())
     }
     pub async fn verify(&self) -> Result<()> {
         let checkout = self.path();
@@ -1618,6 +1633,28 @@ mod tests {
             "main change\n"
         );
         assert!(!repo.join(".git/MERGE_HEAD").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn gate_snapshot_stages_untracked_files_without_touching_source_index() {
+        let (root, _state, task, _db) = integration_fixture("gate-index").await;
+        let source = Path::new(task.worktree.as_ref().unwrap());
+        let base = git(source, &["rev-parse", "HEAD"]).await.unwrap();
+        std::fs::write(source.join("new.md"), "# New document\n").unwrap();
+        let snapshot = ReviewSandbox::create(source, &base).await.unwrap();
+        snapshot.stage_for_gates().await.unwrap();
+        assert_eq!(
+            git(&snapshot.path(), &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            "new.md"
+        );
+        assert!(git(source, &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap()
+            .is_empty());
+        snapshot.verify().await.unwrap();
+        drop(snapshot);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]

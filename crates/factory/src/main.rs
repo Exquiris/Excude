@@ -2417,6 +2417,7 @@ async fn verify_task(
     }
     let (worktree, base, fingerprint) = task_fingerprint(&app, &task).await?;
     let sandbox = workspace::ReviewSandbox::create(&worktree, &base).await?;
+    sandbox.stage_for_gates().await?;
     app.db.event(
         Some(id),
         "Operator started host verification in disposable checkout",

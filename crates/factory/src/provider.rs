@@ -353,7 +353,7 @@ pub async fn execute(context: Execution<'_>) -> Outcome {
                         ));
                     }
                 }
-                match run_gates(cfg, profile, db, task, worktree).await {
+                match run_task_snapshot_gates(cfg, profile, db, task, worktree).await {
                     Ok(gates) => {
                         if (profile.review_rounds == 0 && feature.is_none())
                             || profile.read_only_roles.contains(&task.role)
@@ -1033,6 +1033,28 @@ async fn run_codex(
         last_message
     }))
 }
+/// Run builder gates against a disposable, indexed snapshot. The worker's
+/// linked Git index is never written by this operation.
+async fn run_task_snapshot_gates(
+    cfg: &Config,
+    profile: &Profile,
+    db: &Db,
+    task: &Task,
+    worktree: &Path,
+) -> Result<Vec<String>> {
+    let base = crate::workspace::verification_base(&cfg.project.repo, worktree).await?;
+    let fingerprint = crate::workspace::source_fingerprint(worktree, &base).await?;
+    let snapshot = crate::workspace::ReviewSandbox::create(worktree, &base).await?;
+    snapshot.stage_for_gates().await?;
+    let result = run_gates(cfg, profile, db, task, &snapshot.path()).await;
+    anyhow::ensure!(
+        crate::workspace::source_fingerprint(worktree, &base).await? == fingerprint,
+        "task source changed during verification"
+    );
+    snapshot.verify().await?;
+    result
+}
+
 pub async fn run_gates(
     cfg: &Config,
     profile: &Profile,

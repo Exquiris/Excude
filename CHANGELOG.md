@@ -34,6 +34,7 @@ Notable changes to Excude are recorded here.
 - Track omitted lesson proposals, reviewer failures and timeouts in the lesson funnel; keep accepted proposals scoped to their source task.
 
 ### Fixed
+- Stage tracked and untracked task changes in disposable checkouts before host gates, without changing the task worktree index.
 - Render Markdown line references with a source-line marker on the corresponding rendered block.
 - Dismiss dashboard dialogs by clicking the backdrop. Clicking inside or dragging out of a dialog keeps it open.
 - Open task source and Markdown line references in the document viewer, with numbered lines and expandable file diffs. Completed tasks can read their saved Git branch after worktree cleanup.
