@@ -23,6 +23,14 @@ review/blocked/failed/interrupted -> queued (explicit retry; fresh ladder)
 
 Dependency creation only references preexisting task IDs; plan importer topologically orders symbolic keys before creating them. Dependencies are satisfied only by completed tasks, not mere worker success. In live mode explicit operator approval commits and merges reviewed changes, runs integration checks, and removes the task worktree after verification. Failed integration retains the worktree for recovery.
 
+The counter delivery fixture adds an objective-specific path under the existing
+mock scheduler. Spec approval creates the graph transactionally. A durable
+integration intent ties the child review to its parent, candidate and policy.
+The factory advances the private ref with compare-and-swap and records the
+completed child in SQLite. If the service restarts between those operations,
+it replays the checked intent before downstream work becomes eligible.
+[Fixture workflow and recovery](../examples/trusted-objective/README.md)
+
 ## Budget and model policy
 The strictest reported quota governs dispatch. 4 simultaneous workers maximum, 2 in conservation, 1 high-priority only close to reserve, 0 at checkpoint/reserve threshold. Unknown/stale quota or explicit backend-denied ordinary usage blocks dispatch. The scheduler persists its quota wait reason and reset estimate separately from manual pause and leaves tasks queued without claiming attempts. The monitor checks at the configured interval (60 seconds by default) or the next reported reset, whichever comes first. Dispatch resumes only after a fresh eligible snapshot and while manual pause is off. A reset estimate is not authorization; missing or stale reset information falls back to the monitor interval. The dashboard also identifies tasks deferred by priority or model restrictions. Individual interrupted tasks intentionally require operator recovery.
 Luna x2 -> Sol x2 -> Astra x1; planning/architecture/integration/performance start on Sol. Conservation waits for higher-tier tasks rather than silently downgrading them. Role assignment/model identifiers are configurable. Escalation is triggered by explicit worker/gate failure, not by subjective quality guesses. A completed Codex turn is not proof that implementation succeeded: review and actual validation are required.

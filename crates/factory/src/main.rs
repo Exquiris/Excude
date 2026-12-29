@@ -4,6 +4,10 @@ mod backend;
 mod boundary;
 mod config;
 mod db;
+mod delivery;
+mod delivery_fixture;
+mod feature;
+mod git_snapshot;
 #[allow(dead_code)] // Protected authority and VM adapter remain unconnected to live dispatch.
 mod lab_authority;
 #[allow(dead_code)] // Synthetic controller awaiting a qualified platform adapter.
@@ -14,10 +18,12 @@ mod lab_manifest;
 mod lab_qualification;
 mod lessons;
 mod manifest;
+mod objective_candidate;
 mod objective_plan;
 mod provider;
 mod quota;
 mod vm_backend;
+mod vm_objective_input;
 mod workspace;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -77,6 +83,9 @@ struct Dashboard {
     quota_wait: Option<QuotaWait>,
     task_quota_waits: std::collections::BTreeMap<i64, QuotaWait>,
     tasks: Vec<Task>,
+    objective_tasks: std::collections::BTreeMap<i64, i64>,
+    feature_roles: Vec<String>,
+    feature_specs: std::collections::BTreeMap<i64, feature::Spec>,
     continuable_reviews: Vec<i64>,
     dispatch_reasons: std::collections::BTreeMap<i64, String>,
     budget_settings: config::BudgetControls,
@@ -102,6 +111,42 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
 }
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
+fn feature_roles(app: &App) -> Vec<String> {
+    if app.cfg.provider.mode != "codex" || app.manifests.is_some() {
+        return vec![];
+    }
+    app.profile
+        .roles
+        .iter()
+        .filter(|role| {
+            !app.profile.approval_roles.contains(role)
+                && !app.profile.read_only_roles.contains(role)
+                && app.profile.verification_available(role)
+        })
+        .cloned()
+        .collect()
+}
+
+async fn submit_feature(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(mut input): Json<NewTask>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    if !feature_roles(&app).contains(&input.role) || !input.dependencies.is_empty() {
+        return Err(
+            anyhow::anyhow!("submit one feature with an eligible trusted-project role").into(),
+        );
+    }
+    if input.acceptance.trim().is_empty() {
+        input.acceptance =
+            "Meet the approved specification and report verification evidence.".into();
+    }
+    let id = app.db.add_feature(input)?;
+    app.wake.notify_one();
+    Ok(Json(json!({"id":id})))
+}
+
 fn autonomy_available(app: &App) -> Result<()> {
     if app.cfg.provider.mode != "mock" || app.manifests.is_some() {
         bail!("bounded autonomy is available only in non-manifest mock mode");
@@ -113,7 +158,8 @@ async fn list_objectives(State(app): State<App>, headers: HeaderMap) -> ApiResul
     autonomy_available(&app)?;
     let mut value = app.db.objectives()?;
     value["defaults"] = json!({"repository":app.cfg.project.repo.to_string_lossy(),
-        "roles":app.profile.roles.iter().filter(|r| !app.profile.approval_roles.contains(r)).collect::<Vec<_>>()});
+        "roles":app.profile.roles.iter().filter(|r| !app.profile.approval_roles.contains(r)).collect::<Vec<_>>(),
+        "delivery_fixture":delivery::available(&app.cfg, &app.profile)});
     Ok(Json(value))
 }
 #[derive(Deserialize)]
@@ -155,6 +201,40 @@ async fn start_objective(
         json!({"id":id,"authority":"local_api_unverified","execution":"mock_only"}),
     ))
 }
+async fn submit_delivery(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<delivery::Submit>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let id = app.db.submit_delivery(input, &app.cfg, &app.profile)?;
+    Ok(Json(
+        json!({"id":id,"status":"awaiting_spec","execution":"mock_only"}),
+    ))
+}
+
+async fn delivery_action(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
+    Json(action): Json<delivery::Action>,
+) -> ApiResult<Json<Value>> {
+    local_mutation(&headers, app.cfg.server.port)?;
+    autonomy_available(&app)?;
+    let worker = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = worker.dispatch_lock.lock().unwrap();
+        worker
+            .db
+            .delivery_action(id, action, &worker.cfg, &worker.profile, &worker.state_dir)
+    })
+    .await
+    .context("fixture objective action failed")??;
+    app.wake.notify_one();
+    Ok(Json(json!({"ok":true,"authority":"local_api_unverified"})))
+}
+
 async fn import_objective_plan(
     State(app): State<App>,
     headers: HeaderMap,
@@ -264,13 +344,16 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live | --check-objective-plan PLAN.json | --check-lab-manifest MANIFEST.json | --check-lab-cleanup MANIFEST.json REPORT.json | --check-vm-preflight]");
+        println!("Run from factory root. cargo run -p software-factory -- [--config config/factory.toml] [--live | --check-objective-plan PLAN.json [--verify-vm-input | --verify-vm-executor] | --stage-objective-candidate PLAN.json RESULT.json NEW_DIRECTORY | --check-lab-manifest MANIFEST.json | --check-lab-cleanup MANIFEST.json REPORT.json | --check-vm-preflight]");
         return Ok(());
     }
     let root = std::env::current_dir()?.canonicalize()?;
     let mut path = PathBuf::from("config/factory.toml");
     let mut live = false;
     let mut check_plan: Option<PathBuf> = None;
+    let mut verify_vm_input = false;
+    let mut verify_vm_executor = false;
+    let mut stage_candidate = None;
     let mut qualify_vm = false;
     let mut check_lab = None;
     let mut check_lab_cleanup = None;
@@ -285,6 +368,8 @@ async fn main() -> Result<()> {
             }
             "--live" => live = true,
             "--qualify-vm" => qualify_vm = true,
+            "--verify-vm-input" => verify_vm_input = true,
+            "--verify-vm-executor" => verify_vm_executor = true,
             "--check-vm-preflight" => check_vm_preflight = true,
             "--demo-lab-controller" => demo_lab = true,
             "--check-lab-manifest" => {
@@ -307,6 +392,17 @@ async fn main() -> Result<()> {
                 );
                 check_lab_cleanup = Some((manifest, report));
             }
+            "--stage-objective-candidate" => {
+                let paths = args.get(i + 1..i + 4).context(
+                    "--stage-objective-candidate needs plan, result and new directory paths",
+                )?;
+                stage_candidate = Some((
+                    PathBuf::from(&paths[0]),
+                    PathBuf::from(&paths[1]),
+                    PathBuf::from(&paths[2]),
+                ));
+                i += 3;
+            }
             "--check-objective-plan" => {
                 i += 1;
                 check_plan = Some(PathBuf::from(
@@ -317,6 +413,47 @@ async fn main() -> Result<()> {
             unknown => bail!("unknown argument: {unknown}"),
         }
         i += 1;
+    }
+    if let Some((plan, artifact, directory)) = stage_candidate {
+        anyhow::ensure!(
+            !live
+                && !qualify_vm
+                && !verify_vm_input
+                && !verify_vm_executor
+                && !check_vm_preflight
+                && !demo_lab
+                && check_plan.is_none()
+                && check_lab.is_none()
+                && check_lab_cleanup.is_none(),
+            "Candidate staging cannot be combined with dispatch or other checks"
+        );
+        let (cfg, profile, contract) = config::load(&root, &path)?;
+        let checked = objective_plan::check(
+            &root.join(plan),
+            &root.join(&path),
+            &cfg,
+            &profile,
+            &contract,
+        )
+        .await?;
+        let report =
+            objective_candidate::stage(&checked, &root.join(artifact), &root.join(directory))
+                .await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if verify_vm_input || verify_vm_executor {
+        anyhow::ensure!(
+            !(verify_vm_input && verify_vm_executor)
+                && check_plan.is_some()
+                && !live
+                && !qualify_vm
+                && !check_vm_preflight
+                && !demo_lab
+                && check_lab.is_none()
+                && check_lab_cleanup.is_none(),
+            "Choose one VM verification with --check-objective-plan and no dispatch or other checks"
+        );
     }
     if demo_lab {
         anyhow::ensure!(
@@ -417,7 +554,7 @@ async fn main() -> Result<()> {
         if live {
             bail!("plan checking cannot enable live execution");
         }
-        let report = objective_plan::check(
+        let mut checked = objective_plan::check(
             &root.join(plan),
             &root.join(&path),
             &cfg,
@@ -425,8 +562,23 @@ async fn main() -> Result<()> {
             &contract,
         )
         .await?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        if report["execution_ready"] != true {
+        if verify_vm_input || verify_vm_executor {
+            let snapshot = checked.snapshot.as_ref().with_context(|| {
+                format!(
+                    "source snapshot unavailable: {}",
+                    checked.report["source_snapshot_error"]
+                )
+            })?;
+            let result =
+                vm_objective_input::check(&root, &checked.head, snapshot, verify_vm_executor)
+                    .await?;
+            checked.report["vm_input_verification"] = result;
+            if verify_vm_executor {
+                checked.report["limits"] = json!("The isolated executor ran a fixed diagnostic. No inference turn, project gate, or approval was started.");
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&checked.report)?);
+        if !verify_vm_input && !verify_vm_executor && checked.report["execution_ready"] != true {
             bail!("objective execution blocked by missing authority and containment capabilities");
         }
         return Ok(());
@@ -614,11 +766,14 @@ async fn main() -> Result<()> {
             get(list_objectives).post(start_objective),
         )
         .route("/api/objectives/import-plan", post(import_objective_plan))
+        .route("/api/objectives/delivery", post(submit_delivery))
+        .route("/api/objectives/{id}/delivery", post(delivery_action))
         .route("/api/objectives/{id}/action", post(objective_action))
         .route("/api/objectives/{id}/amend", post(amend_objective))
         .route("/api/objectives/{id}/messages", post(objective_message))
         .route("/api/lesson-metrics", get(lesson_metrics))
         .route("/api/tasks", post(add_task))
+        .route("/api/features", post(submit_feature))
         .route("/api/lessons", get(list_lessons).post(create_lesson))
         .route("/api/lessons/{id}", axum::routing::patch(update_lesson))
         .route("/api/lessons/{id}/feedback", post(lesson_feedback))
@@ -879,6 +1034,9 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json
         quota_wait,
         task_quota_waits,
         tasks,
+        objective_tasks: app.db.managed_tasks()?,
+        feature_roles: feature_roles(&app),
+        feature_specs: app.db.feature_specs()?,
         continuable_reviews,
         dispatch_reasons,
         budget_settings: config::BudgetControls::from_budget(&budget),
@@ -1212,6 +1370,7 @@ async fn task_diff(
 #[derive(Deserialize)]
 struct Action {
     action: String,
+    spec_revision: Option<i64>,
     feedback: Option<String>,
 }
 fn staged_identity(
@@ -1245,6 +1404,29 @@ async fn task_action(
         anyhow::anyhow!("another integration is in progress; try again after it finishes")
     })?;
     match action.action.as_str() {
+        "approve_spec" | "revise_spec" => {
+            let task = app.db.get(id)?;
+            if !feature_roles(&app).contains(&task.role) {
+                return Err(anyhow::anyhow!(
+                    "feature specification actions are unavailable for this role"
+                )
+                .into());
+            }
+            let revision = action
+                .spec_revision
+                .context("the reviewed specification revision is required")?;
+            let feedback = if action.action == "revise_spec" {
+                Some(
+                    action
+                        .feedback
+                        .as_deref()
+                        .context("specification feedback is required")?,
+                )
+            } else {
+                None
+            };
+            app.db.decide_feature_spec(id, revision, feedback)?;
+        }
         "approve" => {
             let task = app.db.get(id)?;
             if app.manifests.is_some() {
@@ -1404,6 +1586,14 @@ async fn task_action(
             app.db.resolve_decision(id, decision)?;
         }
         "retry" => {
+            if app
+                .db
+                .feature_spec(id)?
+                .is_some_and(|spec| !spec.approved && spec.brief.is_some())
+            {
+                return Err(anyhow::anyhow!("approve or revise the pending specification").into());
+            }
+
             if let Some(feedback) = action.feedback.as_deref() {
                 if feedback.len() > 4000 {
                     return Err(anyhow::anyhow!("feedback exceeds 4000 bytes").into());
@@ -1656,8 +1846,11 @@ fn eligible_model<'a>(
     }
     let tier = config::route(&app.profile, &task.role, task.attempts, false)
         .context("model attempts exhausted; request rework after inspection")?;
-    if app.db.objective_for_task(task.id)?.is_some() {
+    if let Some(id) = app.db.objective_for_task(task.id)? {
         autonomy_available(app)?;
+        if app.db.is_delivery(id)? && !delivery::available(&app.cfg, &app.profile) {
+            bail!("fixture delivery is disabled for this profile");
+        }
         app.db.objective_dispatch(task.id, Some(tier))?;
     }
     if policy.conservative && tier != "luna" {
@@ -1931,8 +2124,24 @@ fn refresh_workspace_metadata(db: &Db, task: Task) -> Result<Task> {
 }
 
 async fn run_task(app: App, task: Task, model: String) -> Result<()> {
-    if app.db.objective_for_task(task.id)?.is_some() && app.cfg.provider.mode != "mock" {
-        bail!("live objective execution requires a qualified execution boundary");
+    let objective = app.db.objective_for_task(task.id)?;
+    if let Some(id) = objective {
+        if app.cfg.provider.mode != "mock" {
+            bail!("live objective execution requires a qualified execution boundary");
+        }
+        if app.db.is_delivery(id)? {
+            autonomy_available(&app)?;
+            anyhow::ensure!(
+                delivery::available(&app.cfg, &app.profile),
+                "fixture delivery is disabled for this profile"
+            );
+            sleep(Duration::from_millis(app.cfg.mock.task_duration_ms)).await;
+            return tokio::task::spawn_blocking(move || {
+                delivery::run(&app.db, &app.state_dir, id, task.id)
+            })
+            .await
+            .context("fixture worker failed")?;
+        }
     }
     app.db.event(
         Some(task.id),
@@ -1955,7 +2164,7 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
     } else {
         None
     };
-    let result = provider::execute(provider::Execution {
+    let execution = provider::Execution {
         cfg: &app.cfg,
         profile: &app.profile,
         contract: &app.contract,
@@ -1965,9 +2174,49 @@ async fn run_task(app: App, task: Task, model: String) -> Result<()> {
         worktree: worktree.as_deref(),
         state_dir: &app.state_dir,
         documents: documents.as_deref(),
-    })
-    .await;
-    if app.db.objective_for_task(task.id)?.is_some() {
+    };
+    let feature = app.db.feature_spec(task.id)?;
+    let result = if feature.as_ref().is_some_and(|spec| !spec.approved) {
+        anyhow::ensure!(
+            feature_roles(&app).contains(&task.role),
+            "feature execution is unavailable for this role"
+        );
+        let worktree = worktree
+            .as_deref()
+            .context("feature requires a live worktree")?;
+        let documents = documents
+            .as_deref()
+            .context("feature requires artifact storage")?;
+        let base = workspace::repo_head(worktree).await?;
+        let before = workspace::source_fingerprint(worktree, &base).await?;
+        let drafted = provider::prepare_feature(&execution, worktree).await;
+        anyhow::ensure!(
+            workspace::repo_head(worktree).await? == base
+                && workspace::source_fingerprint(worktree, &base).await? == before,
+            "read-only specification stage changed its worktree"
+        );
+        match drafted {
+            Ok(brief) if brief.trim_start().starts_with("NEEDS_HUMAN") => {
+                artifacts::write(documents, "brief.md", &brief)?;
+                provider::Outcome::Blocked(brief)
+            }
+            Ok(brief) => {
+                artifacts::write(documents, "brief.md", &brief)?;
+                app.db.record_feature_spec(task.id, &base, &brief)?;
+                return Ok(());
+            }
+            Err(outcome) => outcome,
+        }
+    } else {
+        if feature.is_some() {
+            anyhow::ensure!(
+                feature_roles(&app).contains(&task.role),
+                "feature execution is unavailable for this role"
+            );
+        }
+        provider::execute(execution).await
+    };
+    if objective.is_some() {
         autonomy_available(&app)?;
         return match result {
             provider::Outcome::Review(_) => app.db.finish_mock_objective(task.id),

@@ -70,7 +70,15 @@ Open **Usage & capacity → Dispatch budget** to adjust worker concurrency, cons
 
 ## Queue a goal or a plan
 
-Use the **New task** button for one task. Provide role, priority, objective, acceptance and optional dependency IDs.
+On a live trusted-project profile, choose **+ New task → Objective** to submit a feature as
+one job. Excude drafts a specification using read-only Codex access. Approve
+it or request a revision in the task inspector. Approval queues the build in
+the same task worktree. Excude runs the profile's checks and independent
+review before handing back the changes. Use the existing staged verification
+and explicit integration controls after review. If dispatch is paused, resume
+it or dispatch the feature individually.
+
+Choose **+ New task → Task** to queue one task. Provide role, priority, instructions, acceptance criteria and optional dependency IDs.
 
 For more complex objectives:
 1. Write a project brief with goals, constraints and acceptance criteria. The game brief template is available as a domain-specific example.
@@ -187,13 +195,18 @@ Live execution requires a compatible Codex CLI, account access and locally confi
 
 See the [Changelog](CHANGELOG.md) for recent changes, [Contributing](CONTRIBUTING.md) for development checks, [Security](SECURITY.md) for reporting and deployment precautions, and [LICENSE](LICENSE) for the MIT license.
 
-## Bounded autonomy (mock only)
+## Objective delivery (mock only)
+
+In the dashboard, open **Objectives → Submit a fixture objective**. Review or clarify the specification, then approve its current revision. With dispatch resumed, Excude validates the two-task plan, corrects a deliberately incomplete candidate, and incorporates each verified commit into a disposable objective branch before releasing dependent work. The handoff links each acceptance criterion to evidence on the combined revision. Accept or reject that revision from **Objectives**.
+
+This is a fixed counter fixture for the default mock profile. It uses synthetic workers and Git content checks inside `.factory/mock/objective-fixtures/` or the equivalent directory for the configured namespace. Your configured project repository is outside the fixture. See [fixture operation and recovery](examples/trusted-objective/README.md).
 
 The [implementation plan and verification](docs/BOUNDED-AUTONOMY-PLAN.md) describe objective contracts, synthetic follow-ups and the dashboard. Run `cargo build` followed by `python3 scripts/evaluate_autonomy_mock.py` for an isolated comparison. Live autonomous execution is unavailable.
 
-For the live objective prerequisite and read-only plan check, see
-[Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md). Live objective
-dispatch remains blocked pending a verified authority and containment boundary.
+The live objective preflight captures the exact committed repository bytes.
+Its opt-in VM input check verifies those files inside a disposable guest.
+Live objective dispatch remains blocked pending a qualified worker and
+protected approval authority. [Live objective execution](docs/LIVE-OBJECTIVE-EXECUTION.md)
 
 The [trusted worker boundary report](docs/TRUSTED-WORKER-BOUNDARY.md) records
 the implemented protocol checks, failed native probe and remaining live blockers.

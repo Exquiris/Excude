@@ -27,6 +27,7 @@ jobs:
       - name: Mock service and plan checks
         run: |
           python3 tests/smoke_server.py
+          python3 tests/test_delivery.py
           python3 tests/test_plan.py
           python3 scripts/import_plan.py examples/plan.json
       - name: Dashboard tests

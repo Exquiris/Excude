@@ -98,7 +98,11 @@ async function api(path,body,method){
 }
 let data,selected=null,globalLog=true,filter="all",taskSort="id",busy=false,notificationTimer, evidenceId=null, evidenceState="", integratingTask=null, integratingKind=null, stagedState={taskId:null,status:""};
 function notice(message,error=false){const t=$("toast");t.textContent=message;t.classList.toggle("error",error);t.hidden=false;clearTimeout(notificationTimer);notificationTimer=setTimeout(()=>t.hidden=true,5000);}
-function statusBadge(s){return '<span class="badge badge-'+esc(s.replaceAll(" ","-"))+'">'+esc(s==="review"?"Needs review":s)+'</span>';}
+function statusBadge(s,label){return '<span class="badge badge-'+esc(s.replaceAll(" ","-"))+'">'+esc(label||(s==="review"?"Needs review":s))+'</span>';}
+function pendingSpecification(task){
+  const spec=data.feature_specs?.[task.id];
+  return task.status==="blocked" && Boolean(spec?.brief) && !spec.approved;
+}
 function remainingLabel(w){if(!w.reset_at)return "Reset unavailable";const diff=Math.max(0,Math.round(w.reset_at-Date.now()/1000));const days=Math.floor(diff/86400),hours=Math.floor(diff%86400/3600),mins=Math.floor(diff%3600/60);return "Reset in "+(days?days+"d ":"")+(hours?hours+"h ":"")+mins+"m";}
 function blocked(t){return t.dependencies.some(id=>!data.tasks.some(x=>x.id===id&&x.status==="completed"));}
 function render(){
@@ -112,13 +116,14 @@ function render(){
   const count=s=>data.tasks.filter(t=>t.status===s).length;
   $("running").textContent=count("running");$("running-sub").textContent=data.dispatch.limit+" dispatch slots · "+data.max_workers+" configured";
   $("queued").textContent=count("queued");$("queued-sub").textContent=data.tasks.filter(t=>t.status==="queued"&&blocked(t)).length+" waiting for dependencies";
-  $("review").textContent=count("review");$("completed").textContent=count("completed");$("task-count").textContent=data.tasks.length+" tasks";
+  $("review").textContent=count("review")+data.tasks.filter(pendingSpecification).length;$("completed").textContent=count("completed");$("task-count").textContent=data.tasks.length+" tasks";
   const statusOrder=["blocked","failed","interrupted","review","running","queued","completed","cancelled"];
   const compare=(a,b)=>taskSort==="priority"?b.priority-a.priority||a.id-b.id:
     taskSort==="status"?(statusOrder.indexOf(a.status)+1||99)-(statusOrder.indexOf(b.status)+1||99)||a.id-b.id:a.id-b.id;
   const focusedRow=document.activeElement?.closest("#task-list tr[data-id]")?.dataset.id;
-  $("task-list").innerHTML=[...data.tasks].sort(compare).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status):t.status===filter)).map(t=>
-    '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(data.task_quota_waits?.[t.id]?"waiting for quota":t.status)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
+  $("task-list").innerHTML=[...data.tasks].sort(compare).filter(t=>filter==="all" || (filter==="issues"?["failed","blocked","interrupted"].includes(t.status)&&!pendingSpecification(t):
+      filter==="review"?t.status==="review"||pendingSpecification(t):t.status===filter)).map(t=>
+    '<tr data-id="'+t.id+'" tabindex="0" class="'+(selected===t.id?"selected":"")+'" aria-label="Inspect task '+esc(t.title)+'"><td><div class="task-name">'+esc(t.title)+'</div><div class="task-meta">#'+t.id+' · '+esc(t.role)+(blocked(t)&&t.status==="queued"?" · waiting on "+esc(t.dependencies.join(", ")):"")+'</div></td><td>'+statusBadge(pendingSpecification(t)?"review":data.task_quota_waits?.[t.id]?"waiting for quota":t.status,pendingSpecification(t)?"Spec review":undefined)+'</td><td><span class="model">'+esc(t.model||"—")+'</span></td><td class="priority-'+esc(priorities[t.priority]?.toLowerCase())+'">'+esc(priorities[t.priority]||"Normal")+'</td></tr>').join("");
   if(focusedRow)$("task-list").querySelector('tr[data-id="'+focusedRow+'"]')?.focus({preventScroll:true});
   $("empty").hidden=$("task-list").children.length>0;
   const q=data.quota;$("usage-source").textContent=q.source==="mock"?"Simulated quota; no tokens consumed":q.source==="magnitude-local"?"Magnitude · local model availability":q.source==="unknown"?"Quota unavailable":"Codex app-server · latest snapshot";
@@ -129,7 +134,6 @@ function render(){
   $("worker-limit").textContent=data.paused?0:data.dispatch.limit;$("reserve").textContent=data.reserve_percent+"%";$("mock-controls").hidden=data.mode!=="mock";
   if(data.budget_settings&&!budgetDirty) fillBudget(data.budget_settings);
   $("budget-source").textContent=data.budget_overridden?"Saved in the factory database.":"Using configuration defaults.";
-  if(!$("task-dialog").open)$("role").innerHTML=data.roles.map(r=>'<option>'+esc(r)+'</option>').join("");
   renderDetail();
   window.ExcudeWorkflow?.render(data);
 }
@@ -187,15 +191,30 @@ function renderDetail(){
   const stagedPassed=stagedState.taskId===t.id&&stagedState.status==="staged_verified";
   const stagedConflict=stagedState.taskId===t.id&&stagedState.status==="staged_conflict";
   const liveReviewButtons=stagedConflict?'<button data-action="retry" class="primary">Ask agent to resolve conflicts</button><button data-action="approve" class="secondary">Recheck merge</button>':stagedPassed?'<button data-action="integrate_verified" class="primary">Integrate verified tree</button><button data-action="approve" class="secondary">Re-run staged verification</button>':'<button data-action="approve" class="primary">Run staged verification</button><button data-action="integrate_verified" class="secondary">Integrate verified tree</button>';
-  const buttons=checkpoint?'<button data-action="checkpoint" class="primary">Record approval</button><button data-action="cancel" class="secondary">Cancel</button>':needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?(data.mode==="codex"?liveReviewButtons:'<button data-action="approve" class="primary">Approve simulated result</button>')+(stagedConflict?'':'<button data-action="retry" class="secondary">Request rework</button>')+'<button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
-  $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(t.status)+'</div><div class="detail-grid">'+
+  const spec = data.feature_specs?.[t.id];
+  const awaitingSpec = pendingSpecification(t);
+  if(awaitingSpec){
+    $("verification-panel").hidden=true;
+    $("rework-feedback").hidden=false;
+  }
+  const objectiveId = data.objective_tasks?.[t.id];
+  if (objectiveId) {
+    $("verification-panel").hidden = true;
+    $("rework-feedback").hidden = true;
+  }
+  const specButtons='<button data-action="approve_spec" class="primary">Approve specification</button><button data-action="revise_spec" class="secondary">Revise specification</button><button data-action="cancel" class="secondary">Cancel</button>';
+  const buttons=objectiveId?"":awaitingSpec?specButtons:checkpoint?'<button data-action="checkpoint" class="primary">Record approval</button><button data-action="cancel" class="secondary">Cancel</button>':needsDecision?'<button data-action="decision" class="primary">Provide decision</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="review"?(data.mode==="codex"?liveReviewButtons:'<button data-action="approve" class="primary">Approve simulated result</button>')+(stagedConflict?'':'<button data-action="retry" class="secondary">Request rework</button>')+'<button data-action="cancel" class="secondary">Cancel</button>':canContinue?'<button data-action="continue_review" class="primary">Continue review loop</button><button data-action="cancel" class="secondary">Cancel</button>':["blocked","failed","interrupted"].includes(t.status)?'<button data-action="retry" class="primary">Retry after inspection</button><button data-action="cancel" class="secondary">Cancel</button>':t.status==="queued"?'<button data-action="dispatch" class="primary">Dispatch this task</button><button data-action="cancel" class="secondary">Cancel queued task</button>':"";
+  $("task-details").innerHTML='<div class="detail-top"><h3>'+esc(t.title)+'</h3>'+statusBadge(awaitingSpec?"review":t.status,awaitingSpec?"Spec review":undefined)+'</div><div class="detail-grid">'+
     [["Role",t.role],["Model",t.model||"Not assigned"],["Attempts",t.attempts],["Dependencies",t.dependencies.join(", ")||"None"],["Branch",t.branch||"—"],["Thread",t.thread_id||"—"],["Worktree",t.worktree||"—"]].map(([k,v])=>'<div><div class="dt">'+esc(k)+'</div><div class="dd">'+esc(v)+'</div></div>').join("")+
     '</div><div class="dt">Objective</div><p class="detail-text">'+esc(t.objective)+'</p><div class="dt">Acceptance criteria</div><p class="detail-text">'+esc(t.acceptance)+'</p>'+(t.summary?'<div class="dt">Latest result</div><div id="worker-summary" class="markdown-body"></div>':"")+
+    (awaitingSpec?'<h4>Proposed specification v'+esc(spec.revision)+'</h4><div id="feature-spec" class="markdown-body"></div>':"")+
+    (objectiveId?'<p class="dispatch-explanation">Managed by objective #'+esc(objectiveId)+'.</p>':"")+
     (dispatchExplanation?'<p class="dispatch-explanation">'+esc(dispatchExplanation)+'</p>':"")+
     (stagedConflict&&t.status==="review"?'<p class="dispatch-explanation">Main is unchanged. Ask the agent to resolve the conflicts in the task worktree, then verify again.</p>':"")+
     (t.status==="review"&&data.mode==="codex"?'<p class="dispatch-explanation">Staged verification runs host checks and leaves this task in review. Integration is a separate action that rechecks the verified tree.</p>':"")+
     '<div class="detail-actions">'+buttons+'</div>';
   if(t.summary)ExcudeRender.markdown($("worker-summary"),t.summary);
+  if(awaitingSpec)ExcudeRender.markdown($("feature-spec"),spec.brief);
   $("review-actions").innerHTML=buttons;
   $("review-actions").hidden=!buttons;
   for(const button of document.querySelectorAll("#task-details [data-action], #review-actions [data-action]")) {
@@ -225,7 +244,7 @@ $("review-actions").onclick=e=>{
   const button=e.target.closest("[data-action]");
   if(!button)return;
   const action=button.dataset.action;
-  if(!["approve","integrate_verified","retry","cancel","dispatch","decision","continue_review"].includes(action))return;
+  if(!["approve","integrate_verified","retry","cancel","dispatch","decision","continue_review","approve_spec","revise_spec"].includes(action))return;
   $("task-details").querySelector('[data-action="'+action+'"]')?.click();
 };
 // Resolve local references in the task viewer instead of navigating the browser.
@@ -520,14 +539,40 @@ async function renderEvents(){
 async function refresh(){if(busy)return;busy=true;try{const results=await Promise.all([api("/api/dashboard"),api("/api/lab/dashboard")]);data=results[0];renderLab(results[1]);if(selected===null&&data.tasks.length)selected=data.tasks.find(t=>t.status==="review")?.id??data.tasks[0].id;render();await Promise.all([renderEvents(),loadBoard()]);}catch(e){notice(e.message,true);}finally{busy=false;}}
 async function mutate(path,body){try{const result=await api(path,body);await refresh();return result;}catch(e){notice(e.message,true);throw e;}}
 $("pause").onclick=()=>{if(data)mutate("/api/control",{paused:!data.paused}).catch(()=>{});};
-$("new-task").onclick=()=>{$("task-form").reset();$("form-error").textContent="";$("task-dialog").showModal();};
+function updateTaskForm(){
+  const feature=$("objective-kind").checked;
+  const roles=feature?data.feature_roles:data.roles;
+  const roleSelect=$("role"), previousRole=roleSelect.value;
+  roleSelect.replaceChildren(...roles.map(role=>new Option(role,role)));
+  if(roles.includes(previousRole))roleSelect.value=previousRole;
+  $("task-dialog-title").textContent=feature?"New objective":"New task";
+  $("task-dialog-description").textContent=feature?"Excude drafts a spec for your approval, then builds and reviews the change.":"Queue a bounded task with explicit completion criteria.";
+  $("objective-label").textContent=feature?"What should Excude build?":"Task instructions";
+  $("task-dependencies").hidden=feature;
+  $("dependencies").disabled=feature;
+  $("acceptance").required=!feature;
+  $("acceptance-label").textContent=feature?"Acceptance criteria (optional)":"Acceptance criteria";
+  $("queue-task").textContent=feature?"Draft specification":"Queue task";
+  $("form-error").textContent="";
+}
+$("new-task").onclick=()=>{
+  if(!data)return;
+  $("task-form").reset();
+  const unavailable=!data.feature_roles?.length;
+  $("objective-kind").disabled=unavailable;
+  $("objective-unavailable").hidden=!unavailable;
+  updateTaskForm();
+  $("task-dialog").showModal();
+};
+$("task-kind").onchange=updateTaskForm;
 $("close-dialog").onclick=$("cancel-dialog").onclick=()=>$("task-dialog").close();
 $("task-form").onsubmit=async e=>{
-  e.preventDefault();const f=new FormData(e.target),raw=String(f.get("dependencies")).trim();
+  e.preventDefault();const f=new FormData(e.target),feature=f.get("kind")==="objective";
+  const raw=String(f.get("dependencies")??"").trim();
   const dependencies=raw?raw.split(",").map(s=>Number(s.trim())):[];
   if(dependencies.some(n=>!Number.isSafeInteger(n)||n<=0)){$("form-error").textContent="Dependencies must be positive task IDs.";return;}
   const submit=e.target.querySelector("[type=submit]");submit.disabled=true;
-  try{const r=await api("/api/tasks",{title:f.get("title"),role:f.get("role"),priority:Number(f.get("priority")),objective:f.get("objective"),acceptance:f.get("acceptance"),dependencies:[...new Set(dependencies)]});selected=r.id;globalLog=false;filter="all";$("filters").querySelectorAll("button").forEach(b=>b.classList.toggle("active",b.dataset.filter==="all"));$("task-dialog").close();await refresh();notice("Task queued");}catch(err){$("form-error").textContent=err.message;}finally{submit.disabled=false;}
+  try{const r=await api(feature?"/api/features":"/api/tasks",{title:f.get("title"),role:f.get("role"),priority:Number(f.get("priority")),objective:f.get("objective"),acceptance:f.get("acceptance"),dependencies:[...new Set(dependencies)]});selected=r.id;globalLog=false;filter="all";$("filters").querySelectorAll("button").forEach(b=>b.classList.toggle("active",b.dataset.filter==="all"));$("task-dialog").close();await refresh();notice(feature?"Objective queued for specification":"Task queued");}catch(err){$("form-error").textContent=err.message;}finally{submit.disabled=false;}
 };
 $("task-sort").onchange=e=>{taskSort=e.target.value;document.querySelector(".tasks-table-wrap").scrollTop=0;if(data)render();};
 $("filters").onclick=e=>{const b=e.target.closest("[data-filter]");if(!b)return;filter=b.dataset.filter;$("filters").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));if(data)render();};
@@ -536,6 +581,15 @@ $("task-list").onclick=e=>selectRow(e.target.closest("tr[data-id]"));
 $("task-list").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();selectRow(e.target.closest("tr[data-id]"));}};
 $("task-details").onclick=async e=>{const b=e.target.closest("[data-action]");if(!b||selected===null)return;const action=b.dataset.action;
   if(action==="decision"){$("decision-input").focus();return;}
+  if(action==="approve_spec"||action==="revise_spec"){
+    const id=selected, spec_revision=data.feature_specs?.[id]?.revision;
+    const feedback=action==="revise_spec"?$("feedback").value.trim():undefined;
+    if(action==="revise_spec"&&!feedback){notice("Enter feedback in Rework instructions.",true);$("feedback").focus();return;}
+    b.disabled=true;
+    try{await mutate("/api/tasks/"+id+"/action",{action,spec_revision,feedback});$("feedback").value="";notice(action==="approve_spec"?"Specification approved. Build queued.":"Specification revision queued.");}
+    catch{}finally{b.disabled=false;}
+    return;
+  }
   if(action==="checkpoint"){
     const feedback=prompt("Record your decision and the evidence reviewed. Approval may unblock dependent tasks.");
     if(!feedback?.trim())return;

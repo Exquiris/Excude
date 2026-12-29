@@ -392,3 +392,68 @@ test("dashboard dialogs dismiss only on a backdrop click", async () => {
   }
   dom.window.close();
 });
+
+test("New task offers live objective intake and shows pending specs in the review queue", async () => {
+  const dom = new JSDOM(read("index.html"), {url:"http://localhost/?preview",runScripts:"outside-only"});
+  const {window}=dom;
+  window.setInterval=()=>0;
+  window.structuredClone=structuredClone;
+  window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  window.HTMLDialogElement.prototype.close=function(){this.open=false;};
+  const vm=require("node:vm");
+  const run=code=>vm.runInContext(code,dom.getInternalVMContext());
+  try {
+    for (const file of ["vendor/marked.umd.js","vendor/purify.min.js","render.js","app.js"]) run(read(file));
+    await new Promise(resolve=>setImmediate(resolve));
+    const $=id=>window.document.getElementById(id);
+    $("new-task").click();
+    assert.equal($("objective-kind").disabled,true);
+    $("cancel-dialog").click();
+    run(`data=structuredClone(mock);data.mode="codex";data.feature_roles=["native"];
+      data.tasks[0].status="blocked";data.tasks[0].summary="Specification ready for approval";
+      data.feature_specs={1:{revision:2,approved:false,brief:"# Proposed change"}};
+      selected=1;filter="review";render();`);
+    assert.match(window.document.querySelector("#task-list tr[data-id='1']").textContent,/Spec review/);
+    assert.match(window.document.querySelector("#feature-spec").textContent,/Proposed change/);
+    assert.ok(window.document.querySelector("#task-details [data-action=approve_spec]"));
+    assert.equal(window.document.querySelector("#task-details [data-action=approve]"),null);
+    $("new-task").click();
+    const form=$("task-form");
+    assert.equal(form.elements.kind.value,"task");
+    assert.equal($("acceptance").required,true);
+    assert.equal($("dependencies").disabled,false);
+    $("title").value="Import schedules";
+    $("objective").value="Support schedule import from CSV files.";
+    $("dependencies").value="1, 3";
+    assert.equal($("objective-kind").disabled,false);
+    $("objective-kind").click();
+    assert.equal($("task-dialog-title").textContent,"New objective");
+    assert.equal($("role").value,"native");
+    assert.equal($("acceptance").required,false);
+    assert.equal($("task-dependencies").hidden,true);
+    assert.equal($("queue-task").textContent,"Draft specification");
+    assert.equal($("title").value,"Import schedules");
+    assert.equal($("objective").value,"Support schedule import from CSV files.");
+    assert.equal(new window.FormData(form).has("dependencies"),false);
+
+    run(`const submissions=[];const previewApi=api;api=(path,body,method)=>{
+      if(body && ["/api/tasks","/api/features"].includes(path)){
+        submissions.push({path,body});return Promise.resolve({id:1});
+      }
+      return previewApi(path,body,method);
+    };`);
+    await form.onsubmit({target:form,preventDefault(){}});
+    $("new-task").click();
+    assert.equal(form.elements.kind.value,"task");
+    $("title").value="Implement CSV validation";
+    $("objective").value="Reject rows with missing dates.";
+    $("acceptance").value="The validation test passes.";
+    $("dependencies").value="1, 3";
+    await form.onsubmit({target:form,preventDefault(){}});
+    assert.deepEqual(JSON.parse(run("JSON.stringify(submissions.map(({path,body})=>[path,body.dependencies]))")),[
+      ["/api/features",[]],["/api/tasks",[1,3]],
+    ]);
+  } finally {
+    dom.window.close();
+  }
+});

@@ -5,6 +5,8 @@ Notable changes to Excude are recorded here.
 ## Unreleased
 
 ### Added
+- Add objective intake for trusted live profiles with versioned specification review before implementation, and a fixed mock delivery fixture with verified candidate handoff and recovery.
+- Bind objective preflight to committed repository bytes, verify those bytes in the disposable VM, and stage scoped returned candidates in a private review repository after operator approval.
 - Add a visible status tracker for the recovery and lesson workstreams.
 - Record the first synthetic recovery walk and its missing revision/process-state fields.
 - Add revision, worktree state, attempt and explicit worker-liveness uncertainty to task handovers, with a safe recovery next step.

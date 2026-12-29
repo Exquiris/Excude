@@ -34,6 +34,16 @@ Clippy with warnings denied remains blocked by three pre-existing findings outsi
 
 **Next:** assess held-out lesson usefulness separately; funnel counters measure reviewer behavior and proposal handling, not lesson effectiveness.
 
+### Lesson history during the objective fixture work
+
+A read-only aggregate of the local live-mode database found 27 independent
+review starts, zero stored lessons and zero funnel metrics. Its most recent
+review start was 27 December, before funnel instrumentation landed on 28
+December. Those records cannot distinguish historical reviewer omission from
+reviewer or proposal failure. A generated lesson requires a valid structured
+proposal, and reuse across tasks requires activation. The objective fixture
+records the induced correction as review evidence and creates no lessons.
+
 ## Separate Magnitude experiment
 
 The pilot is parked in local worktree `/Users/fabiorosado/github/Excude-magnitude-pilot`, branch `research/magnitude-pilot`, commit `ce39094`. It is not merged into `main`.

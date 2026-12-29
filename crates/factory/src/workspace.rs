@@ -36,6 +36,11 @@ pub async fn repo_head(repo: &Path) -> Result<String> {
     git(repo, &["rev-parse", "HEAD"]).await
 }
 
+pub async fn require_ancestor(worktree: &Path, base: &str) -> Result<()> {
+    git(worktree, &["merge-base", "--is-ancestor", base, "HEAD"]).await?;
+    Ok(())
+}
+
 /// Read-only recovery details for a handover. A saved branch revision is not
 /// evidence that a worker is still running; process liveness is not tracked.
 pub async fn recovery_snapshot(repo: &Path, task: &Task) -> serde_json::Value {

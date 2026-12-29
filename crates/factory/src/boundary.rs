@@ -170,12 +170,16 @@ mod tests {
 /// Explicitly enumerated file bytes. No filesystem paths are opened by the
 /// recipient. A trusted snapshot producer must determine the complete file set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Tracked and untracked entries await a qualified snapshot producer.
+#[allow(dead_code)] // Untracked inputs still lack a qualified producer.
 pub enum EntryKind {
     Tracked,
+    TrackedExecutable,
     Untracked,
     Generated,
 }
+
+pub const MAX_SNAPSHOT_ENTRIES: usize = 4096;
+pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Snapshot {
     entries: BTreeMap<String, (EntryKind, Vec<u8>)>,
@@ -185,28 +189,20 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn from_entries(entries: Vec<(String, EntryKind, Vec<u8>)>) -> Result<Self> {
         use sha2::{Digest, Sha256};
-        ensure!(entries.len() <= 4096, "snapshot entry limit exceeded");
+        ensure!(
+            entries.len() <= MAX_SNAPSHOT_ENTRIES,
+            "snapshot entry limit exceeded"
+        );
         let mut files = BTreeMap::new();
         let mut names = std::collections::BTreeSet::new();
+        let mut directories = BTreeMap::new();
         let mut total = 0usize;
         for (path, kind, bytes) in entries {
-            ensure!(
-                !path.is_empty()
-                    && path.len() <= 1024
-                    && path.is_ascii()
-                    && !path.contains('\\')
-                    && !path.contains('\0')
-                    && !path.starts_with('/')
-                    && path.split('/').all(|p| !p.is_empty()
-                        && p != "."
-                        && p != ".."
-                        && !p.eq_ignore_ascii_case(".git")),
-                "invalid snapshot path"
-            );
+            Self::validate_path(&path)?;
             total = total
                 .checked_add(bytes.len())
                 .ok_or_else(|| anyhow::anyhow!("snapshot too large"))?;
-            ensure!(total <= 64 * 1024 * 1024, "snapshot too large");
+            ensure!(total <= MAX_SNAPSHOT_BYTES, "snapshot too large");
             ensure!(
                 names.insert(path.to_ascii_lowercase()),
                 "case-colliding snapshot path"
@@ -219,10 +215,11 @@ impl Snapshot {
         let mut hash = Sha256::new();
         for (path, (kind, bytes)) in &files {
             for (index, _) in path.match_indices('/') {
-                ensure!(
-                    !names.contains(&path[..index].to_ascii_lowercase()),
-                    "file and directory collision"
-                );
+                let prefix = &path[..index];
+                let normalized = prefix.to_ascii_lowercase();
+                ensure!(!names.contains(&normalized), "file and directory collision");
+                let spelling = directories.entry(normalized).or_insert(prefix);
+                ensure!(*spelling == prefix, "case-colliding snapshot directory");
             }
             hash.update((path.len() as u64).to_be_bytes());
             hash.update(path.as_bytes());
@@ -230,6 +227,7 @@ impl Snapshot {
                 EntryKind::Tracked => 1,
                 EntryKind::Untracked => 2,
                 EntryKind::Generated => 3,
+                EntryKind::TrackedExecutable => 4,
             }]);
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
@@ -239,6 +237,37 @@ impl Snapshot {
             digest: format!("{:x}", hash.finalize()),
         })
     }
+    pub(crate) fn validate_path(path: &str) -> Result<()> {
+        ensure!(
+            !path.is_empty()
+                && path.len() <= 1024
+                && path.is_ascii()
+                && !path.contains('\\')
+                && !path.bytes().any(|b| b.is_ascii_control())
+                && !path.starts_with('/')
+                && path.split('/').all(|p| !p.is_empty()
+                    && p != "."
+                    && p != ".."
+                    && !p.eq_ignore_ascii_case(".git")),
+            "invalid snapshot path"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&str, EntryKind, &[u8])> {
+        self.entries
+            .iter()
+            .map(|(path, (kind, bytes))| (path.as_str(), *kind, bytes.as_slice()))
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn byte_count(&self) -> usize {
+        self.entries.values().map(|(_, bytes)| bytes.len()).sum()
+    }
+
     pub fn digest(&self) -> &str {
         &self.digest
     }
@@ -277,7 +306,6 @@ pub fn validate_artifact_return(
     allowed_paths: &std::collections::BTreeSet<String>,
     returned: ArtifactReturn,
 ) -> Result<Snapshot> {
-    use sha2::{Digest, Sha256};
     expected.validate()?;
     ensure!(
         expected.artifact == base.digest,
@@ -291,14 +319,23 @@ pub fn validate_artifact_return(
         returned.base_snapshot == base.digest,
         "artifact base snapshot changed"
     );
+    apply_scoped_changes(base, allowed_paths, returned.changes)
+}
+
+pub(crate) fn apply_scoped_changes(
+    base: &Snapshot,
+    allowed_paths: &std::collections::BTreeSet<String>,
+    changes: Vec<ArtifactChange>,
+) -> Result<Snapshot> {
+    use sha2::{Digest, Sha256};
     ensure!(
-        !returned.changes.is_empty() && returned.changes.len() <= 128,
+        !changes.is_empty() && changes.len() <= 128,
         "invalid artifact change count"
     );
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0usize;
     let mut entries = base.entries.clone();
-    for change in returned.changes {
+    for change in changes {
         ensure!(
             allowed_paths.contains(&change.path) && seen.insert(change.path.clone()),
             "artifact path is outside scope or duplicated"

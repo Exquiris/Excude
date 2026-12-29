@@ -15,13 +15,12 @@ qualified for live objectives.
   evidence cannot authorize live work. The synthetic path persists binding
   metadata alongside evidence. This ledger is not a credential, signature or
   protection against a process able to modify factory memory or state.
-- The byte snapshot format accepts explicitly enumerated tracked, untracked
-  and generated entries, binds names, types and bytes in a deterministic digest,
-  and rejects traversal, duplicates, case collisions and oversized inputs.
-  The current synthetic adapter snapshots a generated manifest only. A trusted
-  full-tree producer, safe materialization and an immutable live handoff do not
-  exist. Symlinks, permissions, executable bits, deletions and platform
-  normalization require a reviewed format before live use.
+- Objective plan preflight now reads a pinned committed Git tree and validates
+  names, bytes, and executable modes against the bounded snapshot format. The
+  optional networkless VM input check transfers those files and confirms the
+  guest checked them and the launcher stopped. This covers source input and
+  excludes uncommitted files, high-privilege operations, returned changes and
+  worker qualification. [Objective source transfer](LIVE-OBJECTIVE-EXECUTION.md#verify-source-transfer-to-the-vm)
 - Objective tasks are forbidden from running host verification gates. The
   existing legacy workflow retains its prior behavior. Live objective dispatch
   is still blocked before worktree preparation.

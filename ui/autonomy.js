@@ -5,7 +5,12 @@
   if (!button) return;
   const dialog = document.createElement("dialog");
   dialog.innerHTML = `<div class="dialog-heading"><div><h2>Objectives</h2><p>Mock execution only. Local operator identity is unverified.</p></div><button class="secondary" data-close>Close</button></div>
-    <div data-list></div><details><summary>Authorize a mock objective</summary>
+    <details data-delivery hidden><summary>Submit a fixture objective</summary>
+    <p>Exercises counter validation in a disposable Git repository using simulated workers.</p>
+    <form data-submit-delivery><label>Title<input name="title" required maxlength="200" value="Count validation"></label>
+    <label>Objective<textarea name="objective" required maxlength="2000">Reject negative counts, preserve zero and positive values, and cover the behavior with tests.</textarea></label>
+    <button class="primary">Draft specification</button></form></details>
+    <div data-list></div><details><summary>Authorize a mock scenario</summary>
     <form data-start><label>Title<input name="title" required maxlength="200"></label>
     <label>Objective<textarea name="objective" required></textarea></label>
     <label>Acceptance criteria<textarea name="acceptance" required></textarea></label>
@@ -20,8 +25,10 @@
   document.body.append(dialog);
   const list = dialog.querySelector("[data-list]");
   const error = dialog.querySelector("[data-error]");
-  const form = dialog.querySelector("form");
+  const form = dialog.querySelector("[data-start]");
   let defaults;
+  let lastObjectives;
+  const drafts = new Map();
   async function api(path, body) {
     const res = await fetch("/api/" + path, body ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)} : {});
     const data = await res.json();
@@ -29,20 +36,118 @@
     return data;
   }
   function showError(e) { error.textContent = e.message; }
+  function text(parent, tag, content) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    parent.append(node);
+    return node;
+  }
+  function renderDelivery(section, obj) {
+    const delivery = obj.delivery;
+    const spec = delivery.specifications.at(-1);
+    text(section, "p", delivery.request);
+    text(section, "h4", `Specification v${spec.revision}`);
+    text(section, "p", spec.research);
+    text(section, "p", spec.constraints);
+    const criteria = text(section, "ul", "");
+    for (const criterion of spec.criteria) text(criteria, "li", `${criterion.id} · ${criterion.requirement}`);
+    text(section, "p", spec.verification_plan);
+    for (const clarification of spec.clarifications) text(section, "p", clarification);
+    const tasks = obj.tasks.length ? text(section, "ul", "") : null;
+    for (const task of obj.tasks) {
+      const dependencies = task.dependencies.length ? ` · after #${task.dependencies.join(", #")}` : "";
+      text(tasks, "li", `#${task.id} ${task.title} · ${task.status}${dependencies}`);
+    }
+    if (obj.status === "escalated") {
+      const blocked = obj.events.at(-1);
+      if (blocked) text(section, "p", blocked.detail);
+    }
+    const handoff = delivery.handoff;
+    if (handoff) {
+      text(section, "h4", "Objective handoff");
+      text(section, "p", handoff.summary);
+      if (handoff.repository) text(section, "p", handoff.repository);
+      text(section, "code", `${handoff.branch} @ ${handoff.candidate}`);
+      text(section, "p", handoff.verification);
+      const evidence = text(section, "ul", "");
+      for (const criterion of handoff.criteria) text(evidence, "li", `${criterion.id} · ${criterion.evidence}`);
+      if (handoff.resolved_findings?.length) text(section, "p", `Resolved findings · ${handoff.resolved_findings.join(", ")}`);
+      for (const deviation of handoff.plan_deviations || []) text(section, "p", deviation);
+      text(section, "p", handoff.limitations);
+    }
+    async function send(action, fields, button, draftKey) {
+      if (button) button.disabled = true;
+      try {
+        await api(`objectives/${obj.id}/delivery`, {action, ...fields});
+        drafts.delete(draftKey);
+        error.textContent = "";
+        await refresh();
+      } catch(e) { showError(e); }
+      finally { if (button) button.disabled = false; }
+    }
+    function control(label, action, fields = {}, primary = false) {
+      const button = text(section, "button", label);
+      button.className = primary ? "primary" : "secondary";
+      button.onclick = () => send(action, fields, button);
+    }
+    function noteForm(label, key, field, fields, actions) {
+      const form = document.createElement("form");
+      const noteLabel = text(form, "label", label);
+      const note = document.createElement("textarea");
+      note.required = true;
+      note.maxLength = 2000;
+      note.rows = 2;
+      note.value = drafts.get(key) || "";
+      note.oninput = () => drafts.set(key, note.value);
+      noteLabel.append(note);
+      for (const [action, name, primary] of actions) {
+        const button = text(form, "button", name);
+        button.type = "submit";
+        button.value = action;
+        button.className = primary ? "primary" : "secondary";
+      }
+      form.onsubmit = e => {
+        e.preventDefault();
+        if (!e.submitter || !note.value.trim()) return;
+        return send(e.submitter.value, {...fields, [field]: note.value.trim()}, e.submitter, key);
+      };
+      section.append(form);
+    }
+    if (obj.status === "awaiting_spec") {
+      const fields = {expected_revision: spec.revision};
+      noteForm("Specification clarification", `spec/${obj.id}/${spec.revision}`, "clarification", fields, [
+        ["revise", "Add clarification", false],
+      ]);
+      control("Approve specification", "approve_spec", fields, true);
+    }
+    if (obj.status === "escalated" && delivery.recoverable) control("Resume after recovery", "recover");
+    if (obj.status === "ready") {
+      noteForm("Decision on this candidate", `candidate/${obj.id}/${handoff.candidate}`, "decision", {candidate: handoff.candidate}, [
+        ["accept", "Accept candidate", true],
+        ["reject", "Reject candidate", false],
+      ]);
+    }
+    if (["awaiting_spec", "active", "escalated", "ready"].includes(obj.status)) control("Cancel objective", "cancel");
+  }
   async function refresh() {
     const data = await api("objectives");
     defaults = data.defaults;
+    dialog.querySelector("[data-delivery]").hidden = !defaults.delivery_fixture;
     const select = form.elements.role;
     if (!select.options.length) for (const role of defaults.roles) select.add(new Option(role,role));
+    const snapshot = JSON.stringify(data.objectives);
+    if (lastObjectives === snapshot) return;
+    lastObjectives = snapshot;
     list.replaceChildren();
     for (const obj of data.objectives) {
       const section = document.createElement("section");
       const heading = document.createElement("h3");
       heading.textContent = `#${obj.id} ${obj.title} · ${obj.status}`;
       section.append(heading);
+      if (obj.delivery) renderDelivery(section, obj);
       const lifecycle = document.createElement("p");
       lifecycle.textContent = `${obj.running_workers || 0} running workers. ${obj.stop_pending ? "Stop pending. " : ""}${obj.stop_semantics || ""}`;
-      section.append(lifecycle);
+      if (!obj.delivery) section.append(lifecycle);
       const details = document.createElement("details");
       const summary = document.createElement("summary");
       summary.textContent = "Contract, tasks, proposals and evidence";
@@ -50,6 +155,8 @@
       pre.style.whiteSpace = "pre-wrap";
       pre.textContent = JSON.stringify(obj,null,2);
       details.append(summary,pre); section.append(details);
+      list.append(section);
+      if (obj.delivery) continue;
       const actions = {active:["pause","cancel"],paused:["resume","cancel"],ready:["accept","reject","cancel"],escalated:["cancel"]}[obj.status] || [];
       for (const action of actions) {
         const b = document.createElement("button"); b.className="secondary"; b.textContent=action;
@@ -78,12 +185,24 @@
         };
         section.append(amend);
       }
-      list.append(section);
     }
   }
   button.hidden = false;
   button.onclick = async () => { dialog.showModal(); try { await refresh(); } catch(e) { showError(e); } };
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.querySelector("[data-submit-delivery]").onsubmit = async e => {
+    e.preventDefault();
+    const fields = new FormData(e.currentTarget);
+    const submit = e.submitter;
+    if (submit) submit.disabled = true;
+    try {
+      await api("objectives/delivery", {title: fields.get("title"), objective: fields.get("objective")});
+      error.textContent = "";
+      dialog.querySelector("[data-delivery]").open = false;
+      await refresh();
+    } catch (e) { showError(e); }
+    finally { if (submit) submit.disabled = false; }
+  };
   form.onsubmit = async e => {
     e.preventDefault();
     if (!defaults) return;
@@ -96,7 +215,9 @@
       error.textContent=""; await refresh();
     } catch(e) { showError(e); }
   };
-  setInterval(() => { if (dialog.open) refresh().catch(showError); },5000);
+  setInterval(() => {
+    if (dialog.open && !list.querySelector("textarea:focus")) refresh().catch(showError);
+  },5000);
   // Live mode rejects this endpoint and keeps the control hidden.
   api("objectives").catch(() => { button.hidden=true; });
   button.hidden = true;

@@ -115,6 +115,12 @@ impl Db {
           INSERT OR IGNORE INTO settings VALUES ('paused','false');")?;
         let db = Self(Arc::new(Mutex::new(conn)));
         db.init_autonomy()?;
+        crate::feature::init(&db.0.lock().unwrap())?;
+        {
+            let mut conn = db.0.lock().unwrap();
+            crate::delivery::init(&conn)?;
+            crate::delivery::recover_interrupted(&mut conn)?;
+        }
         // Do not silently restart a potentially orphaned subprocess.
         let n = db.0.lock().unwrap().execute("UPDATE tasks SET status='interrupted', summary='Factory restarted during execution; check for surviving worker processes before retrying.' WHERE status='running'", [])?;
         if n > 0 {
@@ -235,6 +241,14 @@ impl Db {
             .ok_or_else(|| anyhow::anyhow!("task not found"))
     }
     pub fn add(&self, task: NewTask) -> Result<i64> {
+        self.add_task(task, false)
+    }
+
+    pub fn add_feature(&self, task: NewTask) -> Result<i64> {
+        self.add_task(task, true)
+    }
+
+    fn add_task(&self, task: NewTask, feature: bool) -> Result<i64> {
         if task.title.trim().is_empty()
             || task.objective.trim().is_empty()
             || task.acceptance.trim().is_empty()
@@ -249,9 +263,10 @@ impl Db {
             bail!("invalid task length or priority");
         }
         let id = {
-            let conn = self.0.lock().unwrap();
+            let mut conn = self.0.lock().unwrap();
+            let tx = conn.transaction()?;
             for dep in &task.dependencies {
-                if conn
+                if tx
                     .query_row("SELECT id FROM tasks WHERE id=?1", [dep], |r| {
                         r.get::<_, i64>(0)
                     })
@@ -261,9 +276,14 @@ impl Db {
                     bail!("dependency {dep} does not exist");
                 }
             }
-            conn.execute("INSERT INTO tasks(title,role,objective,acceptance,priority,dependencies) VALUES (?1,?2,?3,?4,?5,?6)",
+            tx.execute("INSERT INTO tasks(title,role,objective,acceptance,priority,dependencies) VALUES (?1,?2,?3,?4,?5,?6)",
              params![task.title,task.role,task.objective,task.acceptance,task.priority,serde_json::to_string(&task.dependencies)?])?;
-            conn.last_insert_rowid()
+            let id = tx.last_insert_rowid();
+            if feature {
+                tx.execute("INSERT INTO feature_specs(task_id) VALUES (?1)", [id])?;
+            }
+            tx.commit()?;
+            id
         };
         self.event(Some(id), "Task queued")?;
         Ok(id)

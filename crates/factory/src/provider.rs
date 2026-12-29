@@ -262,7 +262,32 @@ pub async fn execute(context: Execution<'_>) -> Outcome {
             }
         }
     }
-    if profile.preparation_roles.contains(&task.role) {
+    let feature = match db.feature_spec(task.id) {
+        Ok(feature) => feature,
+        Err(error) => return Outcome::Blocked(format!("Could not load specification: {error:#}")),
+    };
+    if let Some(spec) = &feature {
+        let (Some(base), Some(brief)) = (&spec.base, &spec.brief) else {
+            return Outcome::Blocked("Feature has no approved specification.".into());
+        };
+        if !spec.approved {
+            return Outcome::Blocked("Feature has no approved specification.".into());
+        }
+        if let Err(error) = crate::workspace::require_ancestor(worktree, base).await {
+            return Outcome::Blocked(format!(
+                "Feature worktree no longer matches its approved base: {error:#}"
+            ));
+        }
+        if let Some(dir) = documents {
+            if let Err(error) = artifacts::write(dir, "brief.md", brief) {
+                return Outcome::Blocked(format!(
+                    "Could not save approved specification: {error:#}"
+                ));
+            }
+        }
+        builder_prompt.push_str("\n\nImplement the approved feature specification below. Work through its steps internally in this worktree and verify the combined result. Escalate only unresolved material scope or permission changes.\n\n");
+        builder_prompt.push_str(brief);
+    } else if profile.preparation_roles.contains(&task.role) {
         if let Some(dir) = documents {
             match prepare_brief(cfg, db, task, model, worktree, state_dir, dir).await {
                 Ok(brief) => {
@@ -305,19 +330,34 @@ pub async fn execute(context: Execution<'_>) -> Outcome {
                 }
                 match run_gates(cfg, profile, db, task, worktree).await {
                     Ok(gates) => {
-                        if profile.review_rounds == 0
+                        if (profile.review_rounds == 0 && feature.is_none())
                             || profile.read_only_roles.contains(&task.role)
                         {
                             Outcome::Review(format!(
                                 "{summary}\nConfigured gates passed; human review still required."
                             ))
                         } else {
+                            let mut review_profile = profile.clone();
+                            if feature.is_some() && review_profile.review_rounds == 0 {
+                                review_profile.review_rounds = 2;
+                            }
+                            let feature_review_task = feature
+                                .as_ref()
+                                .and_then(|spec| spec.brief.as_ref())
+                                .map(|brief| {
+                                    let mut review_task = task.clone();
+                                    review_task
+                                        .acceptance
+                                        .push_str("\n\nApproved feature specification:\n");
+                                    review_task.acceptance.push_str(brief);
+                                    review_task
+                                });
                             let review = independent_review(
                                 cfg,
-                                profile,
+                                &review_profile,
                                 contract,
                                 db,
-                                task,
+                                feature_review_task.as_ref().unwrap_or(task),
                                 model,
                                 (worktree, &gates),
                             )
@@ -381,6 +421,31 @@ async fn preparation_step(
             "Preparation timed out; inspect worker processes before retrying.".into(),
         )),
     }
+}
+
+pub async fn prepare_feature(context: &Execution<'_>, worktree: &Path) -> Result<String, Outcome> {
+    let task = context.task;
+    let prompt = format!(
+        "Investigate the repository and propose a specification for feature #{}: {}.
+Objective: {}
+Acceptance request: {}
+Prior operator feedback: {}
+Project contract:
+{}
+Return Markdown with repository findings, implementation steps, acceptance criteria and how to verify them. Keep work in one feature branch and break implementation into small steps. State assumptions. Ask questions only for material ambiguities that prevent a safe implementation. If clarification is required begin with NEEDS_HUMAN. Do not change files.",
+        task.id, task.title, task.objective, task.acceptance,
+        task.summary.as_deref().unwrap_or("None"), context.contract,
+    );
+    preparation_step(
+        context.cfg,
+        context.db,
+        task,
+        context.model,
+        worktree,
+        &prompt,
+        "researcher",
+    )
+    .await
 }
 
 async fn prepare_brief(

@@ -2,9 +2,10 @@
 //! never by a request body. No live provider may enter this path.
 use crate::{config::Profile, db::Db};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -186,33 +187,7 @@ impl Db {
             VALUES (?1,1,?2,'Initial fixed mock plan')",
             params![id, serde_json::to_string(&contract)?],
         )?;
-        let mut ids = std::collections::BTreeMap::<String, i64>::new();
-        for key in order {
-            let task = plan
-                .tasks
-                .iter()
-                .find(|t| t.key == key)
-                .context("validated task missing")?;
-            let deps: Vec<i64> = task.depends_on.iter().map(|d| ids[d]).collect();
-            tx.execute(
-                "INSERT INTO tasks(title,role,objective,acceptance,priority,dependencies)
-                VALUES (?1,?2,?3,?4,1,?5)",
-                params![
-                    task.title,
-                    task.role,
-                    task.objective,
-                    task.acceptance,
-                    serde_json::to_string(&deps)?
-                ],
-            )?;
-            let task_id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO objective_tasks(task_id,objective_id,depth,parent_id)
-                VALUES (?1,?2,0,NULL)",
-                params![task_id, id],
-            )?;
-            ids.insert(key, task_id);
-        }
+        let ids = insert_plan_tasks(&tx, id, plan, order)?;
         tx.execute(
             "INSERT INTO objective_plan_imports(digest,objective_id,task_ids) VALUES (?1,?2,?3)",
             params![digest, id, serde_json::to_string(&ids)?],
@@ -274,10 +249,17 @@ impl Db {
             .optional()?)
     }
 
+    pub fn managed_tasks(&self) -> Result<BTreeMap<i64, i64>> {
+        let conn = self.0.lock().unwrap();
+        let mut query = conn.prepare("SELECT task_id,objective_id FROM objective_tasks")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn objective_dispatch(&self, task: i64, model: Option<&str>) -> Result<()> {
         let conn = self.0.lock().unwrap();
         let row: Option<(i64,String,String,i64)> = conn.query_row(
-            "SELECT o.id,o.contract,o.status,o.created FROM objectives o JOIN objective_tasks t ON t.objective_id=o.id WHERE t.task_id=?1",
+            "SELECT o.id,o.contract,o.status,COALESCE(d.started,o.created) FROM objectives o JOIN objective_tasks t ON t.objective_id=o.id LEFT JOIN objective_deliveries d ON d.objective_id=o.id WHERE t.task_id=?1",
             [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         let Some((id, raw, status, created)) = row else {
             return Ok(());
@@ -310,7 +292,7 @@ impl Db {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         let ids = {
-            let mut stmt = tx.prepare("SELECT id FROM objectives WHERE status IN ('active','paused') AND created + json_extract(contract,'$.timeout_secs') <= unixepoch()")?;
+            let mut stmt = tx.prepare("SELECT o.id FROM objectives o LEFT JOIN objective_deliveries d ON d.objective_id=o.id WHERE o.status IN ('active','paused') AND COALESCE(d.started,o.created) + json_extract(o.contract,'$.timeout_secs') <= unixepoch()")?;
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -434,6 +416,14 @@ impl Db {
         }
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
+        let fixture: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objective_deliveries WHERE objective_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if fixture {
+            bail!("use fixture objective actions for this delivery");
+        }
         let (status,created,root_role): (String,i64,String) = tx.query_row(
             "SELECT o.status,o.created,t.role FROM objectives o JOIN objective_tasks x ON x.objective_id=o.id JOIN tasks t ON t.id=x.task_id WHERE o.id=?1 AND x.depth=0",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -501,6 +491,14 @@ impl Db {
     pub fn objective_action(&self, id: i64, action: &str, decision: Option<&str>) -> Result<()> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
+        let fixture: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objective_deliveries WHERE objective_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if fixture {
+            bail!("use fixture objective actions for this delivery");
+        }
         let status: String = tx
             .query_row("SELECT status FROM objectives WHERE id=?1", [id], |r| {
                 r.get(0)
@@ -620,13 +618,53 @@ impl Db {
             let mut q = conn.prepare("SELECT revision,contract,reason,created FROM objective_contract_versions WHERE objective_id=?1 ORDER BY revision")?;
             let versions = q.query_map([id],|r| Ok(json!({"revision":r.get::<_,i64>(0)?,"contract":serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or(Value::Null),"reason":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let running = tasks.iter().filter(|t| t["status"] == "running").count();
-            out.push(json!({"id":id,"title":title,"contract":serde_json::from_str::<Value>(&contract)?,"status":status,"created":created,"decision":decision,"tasks":tasks,"proposals":proposals,"events":events,"messages":messages,"contract_versions":versions,"simulated":true,
+            let mut objective = json!({"id":id,"title":title,"contract":serde_json::from_str::<Value>(&contract)?,"status":status,"created":created,"decision":decision,"tasks":tasks,"proposals":proposals,"events":events,"messages":messages,"contract_versions":versions,"simulated":true,
                 "running_workers":running,"scheduling_enabled":status == "active",
                 "stop_pending":matches!(status.as_str(),"cancelled"|"escalated") && running > 0,
-                "stop_semantics":"Pause prevents new scheduling. Cancellation and expiry do not terminate running workers; mock results are discarded when they return."}));
+                "stop_semantics":"Pause prevents new scheduling. Cancellation and expiry do not terminate running workers; mock results are discarded when they return."});
+            if let Some(delivery) = crate::delivery::view(&conn, id)? {
+                objective["delivery"] = delivery;
+            }
+            out.push(objective);
         }
         Ok(json!({"objectives":out,"authority":"local_api_unverified","execution":"mock_only"}))
     }
+}
+
+pub(crate) fn insert_plan_tasks(
+    tx: &Transaction<'_>,
+    objective: i64,
+    plan: &crate::objective_plan::Plan,
+    order: Vec<String>,
+) -> Result<BTreeMap<String, i64>> {
+    let mut ids = BTreeMap::<String, i64>::new();
+    for key in order {
+        let task = plan
+            .tasks
+            .iter()
+            .find(|t| t.key == key)
+            .context("validated task missing")?;
+        let deps: Vec<i64> = task.depends_on.iter().map(|d| ids[d]).collect();
+        tx.execute(
+            "INSERT INTO tasks(title,role,objective,acceptance,priority,dependencies)
+                VALUES (?1,?2,?3,?4,1,?5)",
+            params![
+                task.title,
+                task.role,
+                task.objective,
+                task.acceptance,
+                serde_json::to_string(&deps)?
+            ],
+        )?;
+        let task_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO objective_tasks(task_id,objective_id,depth,parent_id)
+                VALUES (?1,?2,0,NULL)",
+            params![task_id, objective],
+        )?;
+        ids.insert(key, task_id);
+    }
+    Ok(ids)
 }
 
 fn insert_proposal(

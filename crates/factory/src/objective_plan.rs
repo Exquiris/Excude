@@ -1,6 +1,8 @@
 //! Read-only objective plan preflight. A digest identifies a draft, not an approval.
 use crate::backend::{ExecutionBackend, LegacyCodexBackend, LIVE_OBJECTIVE_REQUIREMENTS};
+use crate::boundary::Snapshot;
 use crate::config::{Config, Profile};
+use crate::git_snapshot::CommittedHead;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,7 +11,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use tokio::process::Command;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,8 @@ pub struct Plan {
     pub max_workers: usize,
     pub max_attempts: usize,
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub write_paths: BTreeSet<String>,
     pub tasks: Vec<PlanTask>,
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -47,6 +50,16 @@ pub fn validate(plan: &Plan, cfg: &Config, profile: &Profile) -> Result<Vec<Stri
         || plan.tasks.len() > 64
     {
         bail!("invalid objective plan bounds or repository");
+    }
+    if plan.write_paths.len() > 128 {
+        bail!("too many objective write paths");
+    }
+    let mut normalized = BTreeSet::new();
+    for path in &plan.write_paths {
+        Snapshot::validate_path(path)?;
+        if !normalized.insert(path.to_ascii_lowercase()) {
+            bail!("case-colliding objective write paths");
+        }
     }
     let mut by_key = BTreeMap::new();
     for t in &plan.tasks {
@@ -94,42 +107,39 @@ pub fn validate(plan: &Plan, cfg: &Config, profile: &Profile) -> Result<Vec<Stri
     }
     Ok(ordered)
 }
-async fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .await
-        .context("running git read-only preflight")?;
-    if !out.status.success() {
-        bail!("git preflight failed");
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+pub struct CheckedPlan {
+    pub report: Value,
+    pub head: CommittedHead,
+    pub snapshot: Option<Snapshot>,
+    pub write_paths: BTreeSet<String>,
 }
+
 pub async fn check(
     path: &Path,
     config_path: &Path,
     cfg: &Config,
     profile: &Profile,
     contract: &str,
-) -> Result<Value> {
+) -> Result<CheckedPlan> {
     let bytes = std::fs::read(path).context("reading objective plan")?;
     if bytes.len() > 1_000_000 {
         bail!("plan too large");
     }
     let plan: Plan = serde_json::from_slice(&bytes).context("invalid objective plan JSON")?;
     let order = validate(&plan, cfg, profile)?;
-    let repo = cfg
-        .project
-        .repo
-        .canonicalize()
-        .context("repository unavailable")?;
-    let top = git(&repo, &["rev-parse", "--show-toplevel"]).await?;
-    if Path::new(&top).canonicalize()? != repo {
-        bail!("configured path must be the Git repository root");
-    }
-    let revision = git(&repo, &["rev-parse", "--verify", "HEAD"]).await?;
+    let head = CommittedHead::resolve(&cfg.project.repo).await?;
+    let (snapshot, source_snapshot_error) = match head.snapshot().await {
+        Ok(snapshot) => (Some(snapshot), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    let source_snapshot = snapshot.as_ref().map(|snapshot| {
+        json!({
+                    "format": "excude-git-tree-v1",
+                    "digest": snapshot.digest(),
+                    "files": snapshot.file_count(),
+                    "bytes": snapshot.byte_count(),
+        })
+    });
     let security_preflight = LegacyCodexBackend
         .require_security(LIVE_OBJECTIVE_REQUIREMENTS)
         .err()
@@ -156,15 +166,20 @@ pub async fn check(
         std::fs::read(config_path)?,
         std::fs::read(&cfg.project.profile)?,
         contract.as_bytes().to_vec(),
-        revision.as_bytes().to_vec(),
+        head.revision.as_bytes().to_vec(),
+        head.tree.as_bytes().to_vec(),
+        source_snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |value| value.to_string().into_bytes()),
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    Ok(json!({
+    let report = json!({
         "version":1, "plan_valid":true, "execution_ready":false,
         "authority":"draft_only", "draft_digest":format!("{:x}",hash.finalize()),
-        "repository":repo, "git_head":revision, "task_order":order,
+        "repository":head.repository, "git_head":head.revision, "git_tree":head.tree, "task_order":order,
+        "source_snapshot":source_snapshot, "source_snapshot_error":source_snapshot_error,
         "provider":cfg.provider.mode, "profile":profile.name,
         "profile_mock_only":profile.mock_only, "manifest_required":profile.manifest_required,
         "backend_security_preflight_error":security_preflight,
@@ -175,8 +190,14 @@ pub async fn check(
             "No authenticated execution evidence bound to an immutable full-tree snapshot",
             "Host verification gates and integration require separately reviewed authority"
         ],
-        "limits":"Git HEAD does not bind uncommitted or untracked files. No worker, gate, or approval was started."
-    }))
+        "limits":"The snapshot covers committed files at the reported tree. No worker, gate, or approval was started."
+    });
+    Ok(CheckedPlan {
+        report,
+        head,
+        snapshot,
+        write_paths: plan.write_paths,
+    })
 }
 
 #[cfg(test)]
